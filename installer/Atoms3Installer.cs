@@ -1059,6 +1059,27 @@ namespace StudySpace
             grid.ClearSelection();
         }
 
+        private void FinalizePendingRowsOnTimeout()
+        {
+            if (this.InvokeRequired)
+            {
+                this.BeginInvoke(new Action(FinalizePendingRowsOnTimeout));
+                return;
+            }
+            for (int i = 0; i < grid.Rows.Count; i++)
+            {
+                string curRes = Convert.ToString(grid.Rows[i].Cells[2].Value);
+                if (curRes == "ー" || curRes == "-")
+                {
+                    grid.Rows[i].Cells[2].Value = "☓";
+                    grid.Rows[i].Cells[3].Value = "タイムアウト（制限時間内に応答がありませんでした）";
+                    DataGridViewCell resCell = grid.Rows[i].Cells[2];
+                    resCell.Style.ForeColor = Color.FromArgb(220, 38, 38);
+                    resCell.Style.BackColor = Color.FromArgb(254, 242, 242);
+                }
+            }
+        }
+
         private void SetGuideStatus(string text, Color color, bool enableRerun)
         {
             if (this.InvokeRequired)
@@ -1078,13 +1099,13 @@ namespace StudySpace
             grid.Rows.Clear();
             SetGuideStatus("⏳ 診断中... ブザー音が鳴ったあと、8秒以内にICカードをリーダーにかざしてください！", Color.FromArgb(37, 99, 235), false);
 
-            AddOrUpdateRow("USB シリアル通信", "ポート: " + portName + " (115200bps)", "-", "接続確認中...");
-            AddOrUpdateRow("マイコン本体・設定情報", "取得中...", "-", "待機中...");
-            AddOrUpdateRow("Wi-Fi ネットワーク", "取得中...", "-", "待機中...");
+            AddOrUpdateRow("USB シリアル通信", "ポート: " + portName + " (115200bps)", "-", "接続確認中 (タイムアウト 10秒)...");
+            AddOrUpdateRow("マイコン本体・設定情報", "取得中...", "-", "待機中 (タイムアウト 10秒)...");
+            AddOrUpdateRow("Wi-Fi ネットワーク", "取得中...", "-", "接続テスト待機中 (タイムアウト 4秒)...");
             AddOrUpdateRow("Unit Buzzer (PORT B 音声テスト)", "PORT B (GPIO 8 / GPIO 7)", "-", "テスト音再生待機中...");
             AddOrUpdateRow("拡張ベース PORT A ＆ NFC通信", "I2C 0x50 (SDA=G38, SCL=G39)", "-", "診断待機中...");
             AddOrUpdateRow("NFC アンテナ電波出力 (13.56MHz)", "FeliCa (NFC-F) モード", "-", "診断待機中...");
-            AddOrUpdateRow("ICカードかざし読取テスト", "待機時間: 8秒間", "-", "⏳ 今すぐリーダーにICカードをかざしてください...");
+            AddOrUpdateRow("ICカードかざし読取テスト", "タイムアウト: 5秒間", "-", "⏳ 今すぐリーダーにICカードをかざしてください...");
 
             Thread worker = new Thread(RunWorker);
             worker.IsBackground = true;
@@ -1109,9 +1130,11 @@ namespace StudySpace
 
                     Thread.Sleep(250);
                     sp.DiscardInBuffer();
-                    sp.Write("STUDYSPACE_DIAG\n");
+                    byte[] diagBytes = Encoding.UTF8.GetBytes("STUDYSPACE_DIAG\n");
+                    sp.BaseStream.Write(diagBytes, 0, diagBytes.Length);
+                    sp.BaseStream.Flush();
 
-                    DateTime deadline = DateTime.Now.AddSeconds(13);
+                    DateTime deadline = DateTime.Now.AddSeconds(11);
                     while (DateTime.Now < deadline)
                     {
                         try
@@ -1180,11 +1203,14 @@ namespace StudySpace
 
                 if (!anyDiagRowReceived)
                 {
-                    AddOrUpdateRow("マイコン本体・設定情報", "USB接続: " + portName, "O", "接続確認済み（※最新ファームウェアに更新すると拠点名やSSIDも表示されます）");
-                    AddOrUpdateRow("Wi-Fi ネットワーク", "本体メモリ設定", "-", "（※最新ファームウェアに更新するとWi-Fi状態も一覧表示されます）");
+                    AddOrUpdateRow("マイコン本体・設定情報", "USB接続: " + portName, "X", "タイムアウト: マイコンが応答しませんでした（側面リセットボタンを1回短押しして再実行してください）");
+                    AddOrUpdateRow("Wi-Fi ネットワーク", "タイムアウト (4秒)", "X", "タイムアウト: マイコンからの応答がありません");
                 }
 
-                SetGuideStatus("✅ 診断テストが完了しました。もう一度テストする場合は左下のボタンを押してください。", Color.FromArgb(22, 163, 74), true);
+                // 診断完了時点でまだ「ー（待機中）」のまま残っている項目があればすべて強制タイムアウト（☓）にする
+                FinalizePendingRowsOnTimeout();
+
+                SetGuideStatus("✅ 診断テストが完了しました（未応答の項目はタイムアウト ☓ として表示しています）。", Color.FromArgb(22, 163, 74), true);
             }
             catch (Exception ex)
             {

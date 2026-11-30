@@ -192,11 +192,28 @@ void runHardwareDiagnostics() {
     Serial.println("==========================================");
 
     // 0. 本体設定値の出力
-    String wifiStatStr = (WiFi.status() == WL_CONNECTED)
-        ? ("接続済み (" + WiFi.SSID() + " / http://studyspace.local)")
-        : (isSetupPortalMode ? "セットアップモード待機中 (自動ポップアップ / http://studyspace.local)" : "未接続");
     Serial.println("DIAG_ROW|マイコン本体・設定情報|ID: " + deviceId + " / 拠点: " + (terminalName.length() ? terminalName : "(未設定)") + "|O|サーバー: " + serverBaseUrl);
-    Serial.println("DIAG_ROW|Wi-Fi ネットワーク|保存SSID: " + (savedSsid.length() ? savedSsid : "(未設定)") + "|" + ((WiFi.status() == WL_CONNECTED) ? "O" : "-") + "|" + wifiStatStr);
+
+    // Wi-Fi 接続テスト（未接続で保存SSIDがある場合は最大4秒だけ接続試行してタイムアウト判定）
+    if (WiFi.status() != WL_CONNECTED && savedSsid.length() > 0) {
+        Serial.println("DIAG_ROW|Wi-Fi ネットワーク|保存SSID: " + savedSsid + "|-|⏳ Wi-Fi 接続テスト中（タイムアウト 4秒）...");
+        WiFi.mode(WIFI_STA);
+        WiFi.setTxPower(WIFI_POWER_15dBm);
+        WiFi.begin(savedSsid.c_str(), savedPass.c_str());
+        unsigned long wStart = millis();
+        while (millis() - wStart < 4000) {
+            if (WiFi.status() == WL_CONNECTED) break;
+            delay(100);
+        }
+    }
+
+    if (WiFi.status() == WL_CONNECTED) {
+        Serial.println("DIAG_ROW|Wi-Fi ネットワーク|保存SSID: " + WiFi.SSID() + "|O|接続成功 (IP: " + WiFi.localIP().toString() + " / http://studyspace.local)");
+    } else if (savedSsid.length() == 0) {
+        Serial.println("DIAG_ROW|Wi-Fi ネットワーク|保存SSID: (未設定)|X|Wi-Fi がまだ設定されていません（インストーラーで設定を書き込んでください）");
+    } else {
+        Serial.println("DIAG_ROW|Wi-Fi ネットワーク|保存SSID: " + savedSsid + "|X|接続タイムアウト（4秒以内に応答なし：2.4GHz帯のSSIDとパスワードを確認してください）");
+    }
 
     // 1. ブザー鳴動テスト (PORT B: GPIO 8 + GPIO 7)
     Serial.println("[DIAG 1/3] Unit Buzzer (PORT B) 鳴動テスト開始...");
@@ -251,17 +268,17 @@ void runHardwareDiagnostics() {
         Serial.println("DIAG_ROW|NFC アンテナ電波出力 (13.56MHz)|FeliCa (NFC-F) モード|X|NFCリーダー未接続のため電波出力なし");
     }
 
-    // 3. 8秒間のカードかざしライブテスト
-    Serial.println("[DIAG 3/3] 8秒間カード読み取りテスト中... 今すぐリーダーにICカードをかざしてください！");
+    // 3. 5秒間のカードかざしライブテスト（タイムアウト5秒）
+    Serial.println("[DIAG 3/3] 5秒間カード読み取りテスト中... 今すぐリーダーにICカードをかざしてください！");
     unsigned long scanStart = millis();
     bool cardFound = false;
-    while (millis() - scanStart < 8000) {
+    while (millis() - scanStart < 5000) {
         if (i2cErr == 0) {
             Units.update();
             String idm = pollNfcCardIdm();
             if (idm.length() > 0) {
                 Serial.println("  ✅ [DIAG CARD DETECTED!] IDm/UID = " + idm);
-                Serial.println("DIAG_ROW|ICカードかざし読取テスト|待機時間: 最大8秒 (FeliCa 0xFFFF/0x0003/0xFE00)|O|カード読取成功！ IDm: " + idm);
+                Serial.println("DIAG_ROW|ICカードかざし読取テスト|待機時間: 最大5秒 (FeliCa 0xFFFF/0x0003/0xFE00)|O|カード読取成功！ IDm: " + idm);
                 buzzer.play(SoundPattern::ENTRY_OK);
                 unsigned long tWait = millis();
                 while (millis() - tWait < 350) { buzzer.update(); delay(5); }
@@ -273,10 +290,10 @@ void runHardwareDiagnostics() {
     }
     if (!cardFound) {
         if (i2cErr == 0) {
-            Serial.println("  ℹ️ 8秒間以内にカードが検出されませんでした。");
-            Serial.println("DIAG_ROW|ICカードかざし読取テスト|待機時間: 8秒間|X|時間内にカードが検出されませんでした（テスト中にかざすと◯になります）");
+            Serial.println("  ℹ️ 5秒間以内にカードが検出されませんでした。");
+            Serial.println("DIAG_ROW|ICカードかざし読取テスト|タイムアウト: 5秒間|X|5秒以内にカードが検出されませんでした（テスト中にかざすと◯になります）");
         } else {
-            Serial.println("DIAG_ROW|ICカードかざし読取テスト|待機時間: 8秒間|X|NFCリーダー未接続のためスキップ");
+            Serial.println("DIAG_ROW|ICカードかざし読取テスト|タイムアウト: 5秒間|X|NFCリーダー未接続のためスキップ");
         }
     }
     Serial.println("DIAG_DONE");
@@ -720,7 +737,7 @@ bool tryConnectSingleSsid(const String& targetSsid, const String& targetPass, un
     return false;
 }
 
-bool connectToMultiWifi(unsigned long timeoutMs = 15000) {
+bool connectToMultiWifi(unsigned long timeoutMs = 7000) {
     WiFi.disconnect(true);
     delay(100);
     WiFi.mode(WIFI_STA);
@@ -1008,8 +1025,8 @@ void setup() {
         }
     }
 
-    // 3. Wi-Fi 接続（繋がらなければ自動でスマホWeb設定モードを起動）
-    if (!connectToMultiWifi(15000)) {
+    // 3. Wi-Fi 接続（繋がらなければ自動でスマホWeb設定モードを起動、タイムアウト7秒）
+    if (!connectToMultiWifi(7000)) {
         Serial.println("[WIFI] 利用可能なWi-Fiが見つからないため、スマホWeb設定モードを起動します。");
         startSetupPortal();
         return;
