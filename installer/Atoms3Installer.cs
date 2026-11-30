@@ -732,30 +732,33 @@ namespace StudySpace
                         SetProgress(20, "STEP 1/2: ATOMS3 Lite へファームウェアと初期設定を一括書き込み中...");
                         AppendLog("ファームウェア＆初期設定プリセットの一括書き込み開始 (" + portName + ")...");
 
-                        // 0x670000 (spiffs先頭4KB) に直接書き込む設定プリセットバイナリを生成
-                        // これにより、万が一書き込み後にシリアルが開かなくても起動時に設定が100%確実に反映される
-                        tempPresetBin = Path.Combine(Path.GetTempPath(), "studyspace_preset_" + Guid.NewGuid().ToString("N") + ".bin");
-                        byte[] presetBuf = new byte[4096];
-                        for (int i = 0; i < presetBuf.Length; i++) presetBuf[i] = 0xFF;
-                        byte[] cmdBytes = Encoding.UTF8.GetBytes(cmdLine);
-                        Array.Copy(cmdBytes, 0, presetBuf, 0, Math.Min(cmdBytes.Length, presetBuf.Length - 1));
-                        presetBuf[Math.Min(cmdBytes.Length, presetBuf.Length - 1)] = 0;
-                        File.WriteAllBytes(tempPresetBin, presetBuf);
+                        // firmware_merged.bin の一時コピーを作成し、オフセット 0x670000 (spiffs先頭) に直接設定文字列を埋め込む
+                        // これにより 1つのファイルとして esptool で一発書き込みでき、overlap エラーも一切発生しない
+                        tempPresetBin = Path.Combine(Path.GetTempPath(), "studyspace_fw_" + Guid.NewGuid().ToString("N") + ".bin");
+                        byte[] mergedBytes = File.ReadAllBytes(firmwareBinPath);
+                        int presetOffset = 0x670000;
+                        if (mergedBytes.Length >= presetOffset + 4096)
+                        {
+                            for (int i = 0; i < 4096; i++) mergedBytes[presetOffset + i] = 0xFF;
+                            byte[] cmdBytes = Encoding.UTF8.GetBytes(cmdLine);
+                            int copyLen = Math.Min(cmdBytes.Length, 4095);
+                            Array.Copy(cmdBytes, 0, mergedBytes, presetOffset, copyLen);
+                            mergedBytes[presetOffset + copyLen] = 0;
+                        }
+                        File.WriteAllBytes(tempPresetBin, mergedBytes);
 
                         string flasherCmd = null;
                         string flasherArgs = null;
 
-                        // NVS (0x9000) のMAC等の上書きを避けつつ、0x0 / 0x8000 / 0xE000 / 0x10000 を書き込むため
-                        // firmware_merged.bin (0x0) と 初期設定プリセット (0x670000) を同時書き込み
                         if (File.Exists(esptoolExePath))
                         {
                             flasherCmd = esptoolExePath;
-                            flasherArgs = string.Format("--chip esp32s3 --port {0} --baud 460800 --before default_reset --after hard_reset write_flash 0x0 \"{1}\" 0x670000 \"{2}\"", portName, firmwareBinPath, tempPresetBin);
+                            flasherArgs = string.Format("--chip esp32s3 --port {0} --baud 460800 --before default_reset --after hard_reset write_flash 0x0 \"{1}\"", portName, tempPresetBin);
                         }
                         else
                         {
                             flasherCmd = "python";
-                            flasherArgs = string.Format("-m esptool --chip esp32s3 --port {0} --baud 460800 --before default_reset --after hard_reset write_flash 0x0 \"{1}\" 0x670000 \"{2}\"", portName, firmwareBinPath, tempPresetBin);
+                            flasherArgs = string.Format("-m esptool --chip esp32s3 --port {0} --baud 460800 --before default_reset --after hard_reset write_flash 0x0 \"{1}\"", portName, tempPresetBin);
                         }
 
                         ProcessStartInfo psi = new ProcessStartInfo(flasherCmd, flasherArgs)

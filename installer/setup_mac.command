@@ -74,21 +74,25 @@ if [[ "$BUZZER_ANS" =~ ^[Nn]$ ]]; then
   BUZZER_ON="0"
 fi
 
-# ファームウェア (.bin) が同梱されている場合は初期設定プリセット (0x670000) と同時に esptool で一括書き込み
+# ファームウェア (.bin) が同梱されている場合は初期設定プリセット (0x670000) をバイナリ内に埋め込んで esptool で一括書き込み
 if [ -f "$CORE_DIR/firmware_merged.bin" ]; then
   echo ""
   echo "⏳ ATOMS3 Lite にファームウェアと初期設定を一括で書き込んでいます..."
   python3 -m pip install --quiet esptool pyserial 2>/dev/null
-  PRESET_BIN="/tmp/studyspace_preset_$$.bin"
+  PRESET_BIN="/tmp/studyspace_fw_$$.bin"
   python3 - <<EOF
+with open("$CORE_DIR/firmware_merged.bin", "rb") as f:
+    data = bytearray(f.read())
 cmd = f"STUDYSPACE_SET|${TERM_NAME}|${WIFI_SSID}|${WIFI_PASS}|${SERVER_URL}|${BUZZER_ON}\n".encode("utf-8")
-buf = bytearray([0xFF] * 4096)
-buf[:len(cmd)] = cmd
-buf[len(cmd)] = 0
+off = 0x670000
+if len(data) >= off + 4096:
+    data[off:off+4096] = b"\xFF" * 4096
+    data[off:off+len(cmd)] = cmd
+    data[off+len(cmd)] = 0
 with open("$PRESET_BIN", "wb") as f:
-    f.write(buf)
+    f.write(data)
 EOF
-  python3 -m esptool --chip esp32s3 --port "$PORT" --baud 460800 --before default_reset --after hard_reset write_flash 0x0 "$CORE_DIR/firmware_merged.bin" 0x670000 "$PRESET_BIN"
+  python3 -m esptool --chip esp32s3 --port "$PORT" --baud 460800 --before default_reset --after hard_reset write_flash 0x0 "$PRESET_BIN"
   rm -f "$PRESET_BIN"
   sleep 2
 fi
