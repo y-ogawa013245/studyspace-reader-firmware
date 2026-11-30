@@ -17,7 +17,8 @@ namespace StudySpace
         private ComboBox cmbPort;
         private Button btnRefreshPort;
         private TextBox txtTermName;
-        private TextBox txtWifiSsid;
+        private ComboBox cmbWifiSsid;
+        private Button btnRefreshWifi;
         private TextBox txtWifiPass;
         private TextBox txtServerUrl;
         private CheckBox chkBuzzer;
@@ -67,7 +68,7 @@ namespace StudySpace
 
             InitializeUI();
             RefreshComPorts();
-            DetectCurrentWifiSsid();
+            Refresh24GhzWifiList();
         }
 
         private void InitializeUI()
@@ -162,14 +163,14 @@ namespace StudySpace
             this.Controls.Add(txtTermName);
             y += 38;
 
-            // 3. Wi-Fi SSID & パスワード
+            // 3. Wi-Fi SSID (2.4GHz専用セレクトボックス) & パスワード
             Label lblSsid = new Label
             {
-                Text = "③ 設置場所の Wi-Fi SSID (2.4GHz帯):",
+                Text = "③ 2.4GHz帯 Wi-Fi を選択 (g系のみ表示):",
                 Font = new Font("Meiryo UI", 9.5f, FontStyle.Bold),
                 ForeColor = Color.FromArgb(30, 41, 59),
                 Location = new Point(24, y),
-                Size = new Size(240, 20)
+                Size = new Size(270, 20)
             };
             this.Controls.Add(lblSsid);
 
@@ -178,25 +179,46 @@ namespace StudySpace
                 Text = "Wi-Fi パスワード:",
                 Font = new Font("Meiryo UI", 9.5f, FontStyle.Bold),
                 ForeColor = Color.FromArgb(30, 41, 59),
-                Location = new Point(280, y),
-                Size = new Size(240, 20)
+                Location = new Point(304, y),
+                Size = new Size(216, 20)
             };
             this.Controls.Add(lblPass);
             y += 24;
 
-            txtWifiSsid = new TextBox
+            cmbWifiSsid = new ComboBox
             {
+                DropDownStyle = ComboBoxStyle.DropDown,
                 Font = new Font("Consolas", 10f),
                 Location = new Point(24, y),
-                Size = new Size(240, 28)
+                Size = new Size(204, 28)
             };
-            this.Controls.Add(txtWifiSsid);
+            cmbWifiSsid.SelectedIndexChanged += (s, e) =>
+            {
+                string selected = GetCleanSsidFromCombo();
+                if (!string.IsNullOrEmpty(selected))
+                {
+                    DetectWifiPasswordForSsid(selected);
+                }
+            };
+            this.Controls.Add(cmbWifiSsid);
+
+            btnRefreshWifi = new Button
+            {
+                Text = "再スキャン",
+                Font = new Font("Meiryo UI", 8.5f),
+                Location = new Point(232, y - 1),
+                Size = new Size(64, 28),
+                BackColor = Color.White,
+                Cursor = Cursors.Hand
+            };
+            btnRefreshWifi.Click += (s, e) => Refresh24GhzWifiList();
+            this.Controls.Add(btnRefreshWifi);
 
             txtWifiPass = new TextBox
             {
                 Font = new Font("Consolas", 10f),
-                Location = new Point(280, y),
-                Size = new Size(240, 28),
+                Location = new Point(304, y),
+                Size = new Size(216, 28),
                 UseSystemPasswordChar = false
             };
             this.Controls.Add(txtWifiPass);
@@ -377,7 +399,184 @@ namespace StudySpace
             }
         }
 
-        private void DetectCurrentWifiSsid()
+        private string GetCleanSsidFromCombo()
+        {
+            string raw = (cmbWifiSsid.Text ?? "").Trim();
+            int tagIdx = raw.IndexOf(" (2.4GHz");
+            if (tagIdx > 0)
+            {
+                raw = raw.Substring(0, tagIdx).Trim();
+            }
+            return raw;
+        }
+
+        private void Refresh24GhzWifiList()
+        {
+            cmbWifiSsid.Items.Clear();
+            List<string> ssid24List = new List<string>();
+            Dictionary<string, int> signalMap = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+
+            // 1. Windows PC の netsh wlan show networks mode=bssid から 2.4GHz 帯 (Channel 1〜14 または 2.4 GHz) の SSID のみを抽出
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo("netsh", "wlan show networks mode=bssid")
+                {
+                    RedirectStandardOutput = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                };
+                using (Process p = Process.Start(psi))
+                {
+                    string output = p.StandardOutput.ReadToEnd();
+                    string currentSsid = null;
+                    bool currentHas24Ghz = false;
+                    int currentBestSignal = 0;
+                    int lastSignal = 0;
+
+                    foreach (string rawLine in output.Split('\n'))
+                    {
+                        string line = rawLine.Trim();
+                        if (line.StartsWith("SSID ") && line.Contains(":"))
+                        {
+                            if (!string.IsNullOrEmpty(currentSsid) && currentHas24Ghz && !currentSsid.StartsWith("StudySpace-Setup-"))
+                            {
+                                if (!ssid24List.Contains(currentSsid)) ssid24List.Add(currentSsid);
+                                signalMap[currentSsid] = currentBestSignal;
+                            }
+                            int idx = line.IndexOf(':');
+                            currentSsid = (idx > 0) ? line.Substring(idx + 1).Trim() : "";
+                            currentHas24Ghz = false;
+                            currentBestSignal = 0;
+                            lastSignal = 0;
+                        }
+                        else if (line.Contains("%"))
+                        {
+                            int idx = line.IndexOf(':');
+                            if (idx > 0)
+                            {
+                                string sigStr = line.Substring(idx + 1).Replace("%", "").Trim();
+                                int sigVal;
+                                if (int.TryParse(sigStr, out sigVal)) lastSignal = sigVal;
+                            }
+                        }
+                        else if (line.Contains("2.4 GHz") || line.Contains("802.11b") || line.Contains("802.11g"))
+                        {
+                            currentHas24Ghz = true;
+                            if (lastSignal > currentBestSignal) currentBestSignal = lastSignal;
+                        }
+                        else if ((line.StartsWith("チャネル") || line.StartsWith("チャンネル") || line.StartsWith("Channel")) && line.Contains(":"))
+                        {
+                            int idx = line.IndexOf(':');
+                            if (idx > 0)
+                            {
+                                string chStr = line.Substring(idx + 1).Trim();
+                                int ch;
+                                if (int.TryParse(chStr, out ch) && ch >= 1 && ch <= 14)
+                                {
+                                    currentHas24Ghz = true;
+                                    if (lastSignal > currentBestSignal) currentBestSignal = lastSignal;
+                                }
+                            }
+                        }
+                    }
+
+                    if (!string.IsNullOrEmpty(currentSsid) && currentHas24Ghz && !currentSsid.StartsWith("StudySpace-Setup-"))
+                    {
+                        if (!ssid24List.Contains(currentSsid)) ssid24List.Add(currentSsid);
+                        signalMap[currentSsid] = currentBestSignal;
+                    }
+                }
+            }
+            catch { }
+
+            // 2. もし ATOMS3 が USB 接続されていればマイコン自身の 2.4GHz アンテナからもスキャン結果を取得して統合
+            if (cmbPort.SelectedItem != null)
+            {
+                string portName = cmbPort.SelectedItem.ToString();
+                try
+                {
+                    using (SerialPort sp = new SerialPort(portName, 115200))
+                    {
+                        sp.Encoding = Encoding.UTF8;
+                        sp.ReadTimeout = 1200;
+                        sp.WriteTimeout = 1000;
+                        sp.DtrEnable = true;
+                        sp.RtsEnable = true;
+                        sp.Open();
+                        Thread.Sleep(150);
+                        sp.DiscardInBuffer();
+                        byte[] cmdBytes = Encoding.UTF8.GetBytes("STUDYSPACE_SCAN\n");
+                        sp.BaseStream.Write(cmdBytes, 0, cmdBytes.Length);
+                        sp.BaseStream.Flush();
+
+                        DateTime deadline = DateTime.Now.AddSeconds(3.2);
+                        while (DateTime.Now < deadline)
+                        {
+                            try
+                            {
+                                string line = sp.ReadLine().Trim();
+                                if (line.StartsWith("WIFI_24G|"))
+                                {
+                                    string[] parts = line.Split('|');
+                                    if (parts.Length >= 3)
+                                    {
+                                        string s = parts[1].Trim();
+                                        if (!string.IsNullOrEmpty(s) && !ssid24List.Contains(s))
+                                        {
+                                            ssid24List.Add(s);
+                                        }
+                                    }
+                                }
+                                else if (line == "WIFI_SCAN_DONE")
+                                {
+                                    break;
+                                }
+                            }
+                            catch (TimeoutException) { break; }
+                        }
+                        sp.Close();
+                    }
+                }
+                catch { }
+            }
+
+            // 現在PCが接続中のSSIDを取得（2.4GHzリストに含まれていれば初期選択にする）
+            string currentPcSsid = GetCurrentConnectedPcSsid();
+
+            foreach (string s in ssid24List)
+            {
+                int sig = signalMap.ContainsKey(s) ? signalMap[s] : 0;
+                string label = sig > 0 ? string.Format("{0} (2.4GHz / {1}%)", s, sig) : string.Format("{0} (2.4GHz)", s);
+                cmbWifiSsid.Items.Add(label);
+            }
+
+            if (cmbWifiSsid.Items.Count > 0)
+            {
+                int selectIdx = 0;
+                if (!string.IsNullOrEmpty(currentPcSsid))
+                {
+                    for (int i = 0; i < ssid24List.Count; i++)
+                    {
+                        if (string.Equals(ssid24List[i], currentPcSsid, StringComparison.OrdinalIgnoreCase))
+                        {
+                            selectIdx = i;
+                            break;
+                        }
+                    }
+                }
+                cmbWifiSsid.SelectedIndex = selectIdx;
+                string selectedSsid = GetCleanSsidFromCombo();
+                DetectWifiPasswordForSsid(selectedSsid);
+                AppendLog("2.4GHz帯 Wi-Fi を検出しました (" + ssid24List.Count + "件): " + string.Join(", ", ssid24List.ToArray()));
+            }
+            else if (!string.IsNullOrEmpty(currentPcSsid))
+            {
+                cmbWifiSsid.Text = currentPcSsid;
+                DetectWifiPasswordForSsid(currentPcSsid);
+            }
+        }
+
+        private string GetCurrentConnectedPcSsid()
         {
             try
             {
@@ -399,18 +598,14 @@ namespace StudySpace
                             if (idx > 0)
                             {
                                 string ssid = trimmed.Substring(idx + 1).Trim();
-                                if (!string.IsNullOrEmpty(ssid))
-                                {
-                                    txtWifiSsid.Text = ssid;
-                                    DetectWifiPasswordForSsid(ssid);
-                                    break;
-                                }
+                                if (!string.IsNullOrEmpty(ssid)) return ssid;
                             }
                         }
                     }
                 }
             }
             catch { }
+            return "";
         }
 
         private void DetectWifiPasswordForSsid(string ssid)
@@ -463,7 +658,7 @@ namespace StudySpace
 
             string selectedPort = cmbPort.SelectedItem.ToString();
             string termName = txtTermName.Text.Trim();
-            string ssid = txtWifiSsid.Text.Trim();
+            string ssid = GetCleanSsidFromCombo();
             string pass = txtWifiPass.Text.Trim();
             string serverUrl = txtServerUrl.Text.Trim();
             bool buzzerOn = chkBuzzer.Checked;
@@ -601,7 +796,9 @@ namespace StudySpace
 
                             Thread.Sleep(250);
                             sp.DiscardInBuffer();
-                            sp.Write(cmdLine);
+                            byte[] cmdBytes = Encoding.UTF8.GetBytes(cmdLine);
+                            sp.BaseStream.Write(cmdBytes, 0, cmdBytes.Length);
+                            sp.BaseStream.Flush();
 
                             DateTime readDeadline = DateTime.Now.AddSeconds(2.5);
                             while (DateTime.Now < readDeadline)

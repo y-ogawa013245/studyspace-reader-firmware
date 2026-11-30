@@ -299,6 +299,16 @@ void checkSerialConfigCommand() {
             Serial.println("STUDYSPACE_READY|" + deviceId + "|" + terminalName + "|" + serverBaseUrl);
         } else if (line == "STUDYSPACE_DIAG" || line == "STUDYSPACE_TEST") {
             runHardwareDiagnostics();
+        } else if (line == "STUDYSPACE_SCAN") {
+            int n = WiFi.scanNetworks(false, false);
+            for (int i = 0; i < n; i++) {
+                String s = WiFi.SSID(i);
+                if (s.length() > 0 && !s.startsWith(SETUP_AP_SSID_PREFIX)) {
+                    Serial.printf("WIFI_24G|%s|%d|%d\n", s.c_str(), (int)WiFi.RSSI(i), (int)WiFi.channel(i));
+                }
+            }
+            WiFi.scanDelete();
+            Serial.println("WIFI_SCAN_DONE");
         }
         return;
     }
@@ -661,37 +671,88 @@ bool initNfcUnit() {
 }
 
 // ============================================================================
-// Wi-Fi接続（保存済みSSIDを最優先で直接接続し、未設定時のみWiFiMultiを使用）
+// Wi-Fi接続（保存済みSSIDを最優先で直接接続し、2.4GHz優先スキャンに対応）
 // ============================================================================
+bool tryConnectSingleSsid(const String& targetSsid, const String& targetPass, unsigned long timeoutMs) {
+    if (targetSsid.length() == 0) return false;
+
+    Serial.printf("[WIFI] Scanning 2.4GHz channels for SSID: %s...\n", targetSsid.c_str());
+    int n = WiFi.scanNetworks(false, false);
+    int bestIdx = -1;
+    int bestRssi = -999;
+    for (int i = 0; i < n; i++) {
+        if (WiFi.SSID(i) == targetSsid) {
+            if (WiFi.RSSI(i) > bestRssi) {
+                bestRssi = WiFi.RSSI(i);
+                bestIdx = i;
+            }
+        }
+    }
+
+    if (bestIdx >= 0) {
+        int32_t ch = WiFi.channel(bestIdx);
+        uint8_t* bssid = WiFi.BSSID(bestIdx);
+        Serial.printf("[WIFI] Found '%s' on 2.4GHz Channel %d (RSSI %d dBm). Connecting with BSSID lock ", targetSsid.c_str(), (int)ch, bestRssi);
+        WiFi.begin(targetSsid.c_str(), targetPass.c_str(), ch, bssid, true);
+    } else {
+        Serial.printf("[WIFI] '%s' not seen in quick scan, trying direct WiFi.begin() ", targetSsid.c_str());
+        WiFi.begin(targetSsid.c_str(), targetPass.c_str());
+    }
+    WiFi.scanDelete();
+
+    unsigned long start = millis();
+    while (millis() - start < timeoutMs) {
+        checkSerialConfigCommand();
+        if (WiFi.status() == WL_CONNECTED) {
+            Serial.println("\n[WIFI] Connected!");
+            Serial.println("  - Connected SSID : " + WiFi.SSID());
+            Serial.println("  - IP Address     : " + WiFi.localIP().toString());
+            return true;
+        }
+        if (digitalRead(BTN_PIN) == LOW) {
+            Serial.println("\n[BUTTON] Setup mode requested during boot.");
+            return false;
+        }
+        blinkLedStartup(0, 0, 45, 1, 200);
+        Serial.print(".");
+    }
+    Serial.printf("\n[WIFI] Connection to '%s' timed out (status=%d).\n", targetSsid.c_str(), (int)WiFi.status());
+    return false;
+}
+
 bool connectToMultiWifi(unsigned long timeoutMs = 15000) {
     WiFi.disconnect(true);
     delay(100);
     WiFi.mode(WIFI_STA);
     // AtomS3 Lite (StampS3) 内蔵3Dアンテナの反射による接続失敗を防ぐ安定化設定
     WiFi.setTxPower(WIFI_POWER_15dBm);
+    WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
+    WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
 
-    // 1. 保存されたSSIDがある場合は WiFiMulti を使わず直接 WiFi.begin() で確実に接続待機
+    // 1. 保存されたSSIDがある場合は2.4GHzチャンネルとBSSIDを特定して確実に接続
     if (savedSsid.length() > 0) {
-        Serial.printf("[WIFI] Connecting directly to saved SSID: %s ", savedSsid.c_str());
-        WiFi.begin(savedSsid.c_str(), savedPass.c_str());
-
-        unsigned long start = millis();
-        while (millis() - start < timeoutMs) {
-            checkSerialConfigCommand();
-            if (WiFi.status() == WL_CONNECTED) {
-                Serial.println("\n[WIFI] Connected!");
-                Serial.println("  - Connected SSID : " + WiFi.SSID());
-                Serial.println("  - IP Address     : " + WiFi.localIP().toString());
+        if (tryConnectSingleSsid(savedSsid, savedPass, timeoutMs)) {
+            return true;
+        }
+        // もし末尾が -g / -a 等でペアの2.4GHz SSIDが存在する場合の自動フォールバック
+        String altSsid = "";
+        if (savedSsid.endsWith("-g")) {
+            altSsid = savedSsid.substring(0, savedSsid.length() - 2) + "-a";
+        } else if (savedSsid.endsWith("-a")) {
+            altSsid = savedSsid.substring(0, savedSsid.length() - 2) + "-g";
+        } else if (savedSsid.indexOf("-G-") > 0) {
+            altSsid = savedSsid;
+            altSsid.replace("-G-", "-A-");
+        } else if (savedSsid.indexOf("-A-") > 0) {
+            altSsid = savedSsid;
+            altSsid.replace("-A-", "-G-");
+        }
+        if (altSsid.length() > 0) {
+            Serial.printf("[WIFI] Trying paired 2.4GHz SSID fallback: %s\n", altSsid.c_str());
+            if (tryConnectSingleSsid(altSsid, savedPass, 10000)) {
                 return true;
             }
-            if (digitalRead(BTN_PIN) == LOW) {
-                Serial.println("\n[BUTTON] Setup mode requested during boot.");
-                return false;
-            }
-            blinkLedStartup(0, 0, 45, 1, 200);
-            Serial.print(".");
         }
-        Serial.printf("\n[WIFI] Direct connection to '%s' timed out (status=%d).\n", savedSsid.c_str(), (int)WiFi.status());
     }
 
     // 2. 事前登録リスト（config.h）がある場合のフォールバック
