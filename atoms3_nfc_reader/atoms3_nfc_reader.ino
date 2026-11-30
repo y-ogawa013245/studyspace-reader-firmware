@@ -562,39 +562,32 @@ void registerCaptivePortalRoutes() {
     webServer.on("/save", HTTP_POST, handlePortalSave);
 
     // iOS / macOS / iPadOS キャプティブポータル自動起動エンドポイント
+    // iOSは "Success" 以外のHTMLが 200 OK で返ると即座に設定シートを自動ポップアップする
     webServer.on("/hotspot-detect.html", HTTP_GET, handlePortalRoot);
     webServer.on("/library/test/success.html", HTTP_GET, handlePortalRoot);
 
     // Android / ChromeOS キャプティブポータル自動起動エンドポイント
-    webServer.on("/generate_204", HTTP_GET, []() {
-        webServer.sendHeader("Location", "http://studyspace.local/", true);
-        webServer.send(302, "text/plain", "");
-    });
-    webServer.on("/gen_204", HTTP_GET, []() {
-        webServer.sendHeader("Location", "http://studyspace.local/", true);
-        webServer.send(302, "text/plain", "");
-    });
+    // 204 ではなく 200 OK で直接設定画面HTMLを返す（または http://setup.studyspace.com/ へ誘導）
+    webServer.on("/generate_204", HTTP_GET, handlePortalRoot);
+    webServer.on("/gen_204", HTTP_GET, handlePortalRoot);
+    webServer.on("/mobile/status.php", HTTP_GET, handlePortalRoot);
 
-    // Windows キャプティブポータル自動起動エンドポイント
+    // Windows / Firefox キャプティブポータル自動起動エンドポイント
     webServer.on("/connecttest.txt", HTTP_GET, []() {
-        webServer.sendHeader("Location", "http://studyspace.local/", true);
+        webServer.sendHeader("Location", "http://setup.studyspace.com/", true);
         webServer.send(302, "text/plain", "");
     });
-    webServer.on("/ncsi.txt", HTTP_GET, []() {
-        webServer.sendHeader("Location", "http://studyspace.local/", true);
-        webServer.send(302, "text/plain", "");
-    });
-    webServer.on("/redirect", HTTP_GET, []() {
-        webServer.sendHeader("Location", "http://studyspace.local/", true);
-        webServer.send(302, "text/plain", "");
-    });
+    webServer.on("/ncsi.txt", HTTP_GET, handlePortalRoot);
+    webServer.on("/redirect", HTTP_GET, handlePortalRoot);
     webServer.on("/canonical.html", HTTP_GET, handlePortalRoot);
     webServer.on("/success.txt", HTTP_GET, handlePortalRoot);
+    webServer.on("/favicon.ico", HTTP_GET, []() {
+        webServer.send(204, "text/plain", "");
+    });
 
     webServer.onNotFound([]() {
-        // どのドメイン名でアクセスされても http://studyspace.local/ の設定画面へ誘導
-        webServer.sendHeader("Location", "http://studyspace.local/", true);
-        webServer.send(302, "text/plain", "");
+        // どのURLやドメイン名でアクセスされてもその場で設定画面を直接表示（リダイレクトループや.local解決失敗を完全防止）
+        handlePortalRoot();
     });
 }
 
