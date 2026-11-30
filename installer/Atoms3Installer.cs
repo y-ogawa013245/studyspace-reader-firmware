@@ -1175,7 +1175,7 @@ namespace StudySpace
                     sp.BaseStream.Write(diagBytes, 0, diagBytes.Length);
                     sp.BaseStream.Flush();
 
-                    DateTime deadline = DateTime.Now.AddSeconds(11);
+                    DateTime deadline = DateTime.Now.AddSeconds(18);
                     while (DateTime.Now < deadline)
                     {
                         try
@@ -1188,6 +1188,11 @@ namespace StudySpace
                             if (line.StartsWith("DIAG_ROW|"))
                             {
                                 anyDiagRowReceived = true;
+                                // マイコンから診断行が届き始めたら、カードタッチ待機(5秒)のために残り時間を最低8秒確保する
+                                if ((deadline - DateTime.Now).TotalSeconds < 8)
+                                {
+                                    deadline = DateTime.Now.AddSeconds(8);
+                                }
                                 string[] parts = line.Split('|');
                                 if (parts.Length >= 5)
                                 {
