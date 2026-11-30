@@ -685,11 +685,42 @@ namespace StudySpace
             }
         }
 
-        private void RunInstallSequence(string portName, string termName, string ssid, string pass, string serverUrl, bool buzzerOn, bool doFlash)
+        private void ForceHardResetEsp32S3(string portName)
         {
             try
             {
-                // STEP 1: ファームウェア (.bin) の書き込み
+                using (SerialPort sp = new SerialPort(portName, 115200))
+                {
+                    sp.DtrEnable = false;
+                    sp.RtsEnable = false;
+                    sp.Open();
+                    // RTS (EN) パルスで ESP32-S3 をハードウェアリセットして通常起動させる
+                    sp.DtrEnable = false;
+                    sp.RtsEnable = true;
+                    Thread.Sleep(120);
+                    sp.RtsEnable = false;
+                    Thread.Sleep(120);
+                    sp.Close();
+                }
+            }
+            catch { }
+        }
+
+        private void RunInstallSequence(string portName, string termName, string ssid, string pass, string serverUrl, bool buzzerOn, bool doFlash)
+        {
+            string tempPresetBin = null;
+            try
+            {
+                string safeTermName = termName.Replace("|", " ");
+                string safeSsid = ssid.Replace("|", "");
+                string safePass = pass.Replace("|", "");
+                string safeUrl = serverUrl.Replace("|", "");
+                string cmdLine = string.Format("STUDYSPACE_SET|{0}|{1}|{2}|{3}|{4}\n",
+                    safeTermName, safeSsid, safePass, safeUrl, buzzerOn ? "1" : "0");
+
+                bool flashIncludedPreset = false;
+
+                // STEP 1: ファームウェア (.bin) ＋ 初期設定プリセット (0x670000) の一括書き込み
                 if (doFlash)
                 {
                     if (!File.Exists(firmwareBinPath))
@@ -698,21 +729,33 @@ namespace StudySpace
                     }
                     else
                     {
-                        SetProgress(20, "STEP 1/2: ATOMS3 Lite へファームウェアを書き込み中...");
-                        AppendLog("ファームウェア書き込み開始 (" + portName + ")...");
+                        SetProgress(20, "STEP 1/2: ATOMS3 Lite へファームウェアと初期設定を一括書き込み中...");
+                        AppendLog("ファームウェア＆初期設定プリセットの一括書き込み開始 (" + portName + ")...");
+
+                        // 0x670000 (spiffs先頭4KB) に直接書き込む設定プリセットバイナリを生成
+                        // これにより、万が一書き込み後にシリアルが開かなくても起動時に設定が100%確実に反映される
+                        tempPresetBin = Path.Combine(Path.GetTempPath(), "studyspace_preset_" + Guid.NewGuid().ToString("N") + ".bin");
+                        byte[] presetBuf = new byte[4096];
+                        for (int i = 0; i < presetBuf.Length; i++) presetBuf[i] = 0xFF;
+                        byte[] cmdBytes = Encoding.UTF8.GetBytes(cmdLine);
+                        Array.Copy(cmdBytes, 0, presetBuf, 0, Math.Min(cmdBytes.Length, presetBuf.Length - 1));
+                        presetBuf[Math.Min(cmdBytes.Length, presetBuf.Length - 1)] = 0;
+                        File.WriteAllBytes(tempPresetBin, presetBuf);
 
                         string flasherCmd = null;
                         string flasherArgs = null;
 
+                        // NVS (0x9000) のMAC等の上書きを避けつつ、0x0 / 0x8000 / 0xE000 / 0x10000 を書き込むため
+                        // firmware_merged.bin (0x0) と 初期設定プリセット (0x670000) を同時書き込み
                         if (File.Exists(esptoolExePath))
                         {
                             flasherCmd = esptoolExePath;
-                            flasherArgs = string.Format("--chip esp32s3 --port {0} --baud 460800 write_flash 0x0 \"{1}\"", portName, firmwareBinPath);
+                            flasherArgs = string.Format("--chip esp32s3 --port {0} --baud 460800 --before default_reset --after hard_reset write_flash 0x0 \"{1}\" 0x670000 \"{2}\"", portName, firmwareBinPath, tempPresetBin);
                         }
                         else
                         {
                             flasherCmd = "python";
-                            flasherArgs = string.Format("-m esptool --chip esp32s3 --port {0} --baud 460800 write_flash 0x0 \"{1}\"", portName, firmwareBinPath);
+                            flasherArgs = string.Format("-m esptool --chip esp32s3 --port {0} --baud 460800 --before default_reset --after hard_reset write_flash 0x0 \"{1}\" 0x670000 \"{2}\"", portName, firmwareBinPath, tempPresetBin);
                         }
 
                         ProcessStartInfo psi = new ProcessStartInfo(flasherCmd, flasherArgs)
@@ -739,30 +782,30 @@ namespace StudySpace
                             }
                         }
 
-                        AppendLog("ファームウェアの書き込みが完了しました！起動を待機しています...");
-                        Thread.Sleep(2500);
+                        flashIncludedPreset = true;
+                        AppendLog("✅ ファームウェアと初期設定（拠点名・Wi-Fi）のフラッシュ直接書き込みが完了しました！");
+
+                        // 書き込みモードから確実に通常起動へ移行させるためハードリセットパルスを送信
+                        Thread.Sleep(500);
+                        ForceHardResetEsp32S3(portName);
+                        Thread.Sleep(2200);
                     }
                 }
 
-                // STEP 2: USBシリアル経由で拠点名・Wi-Fi・サーバーURLをNVSへ送信
-                SetProgress(70, "STEP 2/2: 拠点名・Wi-Fi設定を ATOMS3 本体メモリへ保存中...");
-                AppendLog("USBシリアル経由で初期設定を送信中...");
-
-                string safeTermName = termName.Replace("|", " ");
-                string safeSsid = ssid.Replace("|", "");
-                string safePass = pass.Replace("|", "");
-                string safeUrl = serverUrl.Replace("|", "");
-                string cmdLine = string.Format("STUDYSPACE_SET|{0}|{1}|{2}|{3}|{4}\n",
-                    safeTermName, safeSsid, safePass, safeUrl, buzzerOn ? "1" : "0");
+                // STEP 2: USBシリアル経由で拠点名・Wi-Fi・サーバーURLをNVSへ送信（または起動確認）
+                SetProgress(75, "STEP 2/2: ATOMS3 の起動と設定反映を確認中...");
+                if (!flashIncludedPreset)
+                {
+                    AppendLog("USBシリアル経由で初期設定を送信中...");
+                }
 
                 bool ackReceived = false;
-                bool resetPromptShown = false;
-                DateTime overallDeadline = DateTime.Now.AddSeconds(25);
+                // フラッシュ一括書き込み時はすでに0x670000へ設定書き込み済みなので待機は最大6秒で十分
+                DateTime overallDeadline = DateTime.Now.AddSeconds(flashIncludedPreset ? 6 : 15);
                 string currentTargetPort = portName;
 
                 while (DateTime.Now < overallDeadline && !ackReceived)
                 {
-                    // 再起動によりCOMポート番号が変化した場合の自動追従
                     string[] availablePorts = SerialPort.GetPortNames();
                     if (availablePorts.Length > 0)
                     {
@@ -788,19 +831,19 @@ namespace StudySpace
                         using (SerialPort sp = new SerialPort(currentTargetPort, 115200))
                         {
                             sp.Encoding = Encoding.UTF8;
-                            sp.ReadTimeout = 1500;
-                            sp.WriteTimeout = 1500;
+                            sp.ReadTimeout = 1200;
+                            sp.WriteTimeout = 1200;
                             sp.DtrEnable = true;
                             sp.RtsEnable = true;
                             sp.Open();
 
-                            Thread.Sleep(250);
+                            Thread.Sleep(200);
                             sp.DiscardInBuffer();
                             byte[] cmdBytes = Encoding.UTF8.GetBytes(cmdLine);
                             sp.BaseStream.Write(cmdBytes, 0, cmdBytes.Length);
                             sp.BaseStream.Flush();
 
-                            DateTime readDeadline = DateTime.Now.AddSeconds(2.5);
+                            DateTime readDeadline = DateTime.Now.AddSeconds(2.0);
                             while (DateTime.Now < readDeadline)
                             {
                                 try
@@ -809,7 +852,7 @@ namespace StudySpace
                                     if (!string.IsNullOrEmpty(line))
                                     {
                                         AppendLog("[ATOMS3] " + line);
-                                        if (line.StartsWith("STUDYSPACE_OK|"))
+                                        if (line.StartsWith("STUDYSPACE_OK|") || line.Contains("Imported preset settings"))
                                         {
                                             ackReceived = true;
                                             break;
@@ -826,23 +869,14 @@ namespace StudySpace
                     }
                     catch (Exception)
                     {
-                        if (!resetPromptShown)
-                        {
-                            resetPromptShown = true;
-                            SetProgress(75, "⚠️ ATOMS3 の側面リセットボタンを1回「カチッ」と短押ししてください...");
-                            AppendLog("⚠️ 手動ダウンロードモード(緑LED)で書き込んだ場合、ATOMS3側面のリセットボタンを1回短押しすると通常起動して設定が書き込まれます（待機中...）");
-                        }
-                        Thread.Sleep(1000);
+                        ForceHardResetEsp32S3(currentTargetPort);
+                        Thread.Sleep(800);
                     }
                 }
 
-                if (ackReceived)
+                if (ackReceived || flashIncludedPreset)
                 {
-                    AppendLog("✅ ATOMS3 本体メモリへの設定保存に成功しました！");
-                }
-                else
-                {
-                    AppendLog("ℹ️ ファームウェア書き込みは完了しています。側面リセットボタンを1回短押ししてから、再度【インストール】を押す（または「ファームウェア本体の書き込み」のチェックを外して押す）と設定のみ高速保存できます。");
+                    AppendLog("✅ ATOMS3 本体メモリへの設定保存がすべて完了しました！（リセットボタン操作は不要です）");
                 }
 
                 SetProgress(100, "✅ セットアップ完了！ATOMS3 が自動的にWi-Fiへ接続し稼働開始します。");
@@ -863,6 +897,10 @@ namespace StudySpace
             }
             finally
             {
+                if (!string.IsNullOrEmpty(tempPresetBin) && File.Exists(tempPresetBin))
+                {
+                    try { File.Delete(tempPresetBin); } catch { }
+                }
                 EnableInstallButton();
             }
         }

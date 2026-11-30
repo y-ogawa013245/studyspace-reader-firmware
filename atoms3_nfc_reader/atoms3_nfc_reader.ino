@@ -24,6 +24,7 @@
 #include <Preferences.h>
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
+#include <esp_partition.h>
 
 // M5Stack公式統合ライブラリ & Unit NFC (ST25R3916) ライブラリ
 #define USING_UNIT_NFC
@@ -135,8 +136,59 @@ String buildDeviceId() {
 
 // ============================================================================
 // 本体メモリ（Preferences / NVS）から設定を読み込み
+// ＋ setup.exe がフラッシュ書き込み時に埋め込んだプリセット領域 (0x670000: spiffs先頭4KB) の自動取り込み
 // ============================================================================
+void importFlashPresetIfPresent() {
+    const esp_partition_t* part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS, NULL);
+    if (!part) return;
+
+    char buf[512];
+    memset(buf, 0, sizeof(buf));
+    if (esp_partition_read(part, 0, buf, sizeof(buf) - 1) != ESP_OK) return;
+
+    String line = String(buf);
+    int nl = line.indexOf('\n');
+    if (nl > 0) line = line.substring(0, nl);
+    line.trim();
+
+    if (!line.startsWith("STUDYSPACE_SET|")) return;
+
+    int p1 = line.indexOf('|');
+    int p2 = line.indexOf('|', p1 + 1);
+    int p3 = line.indexOf('|', p2 + 1);
+    int p4 = line.indexOf('|', p3 + 1);
+    int p5 = line.indexOf('|', p4 + 1);
+    if (p1 >= 0 && p2 >= 0 && p3 >= 0 && p4 >= 0 && p5 >= 0) {
+        String newTermName  = line.substring(p1 + 1, p2);
+        String newSsid      = line.substring(p2 + 1, p3);
+        String newPass      = line.substring(p3 + 1, p4);
+        String newServerUrl = line.substring(p4 + 1, p5);
+        String newBuzzerStr = line.substring(p5 + 1);
+        newTermName.trim();
+        newSsid.trim();
+        newServerUrl.trim();
+        if (newServerUrl.endsWith("/")) newServerUrl.remove(newServerUrl.length() - 1);
+        bool newBuzzerOn = (newBuzzerStr != "0");
+
+        prefs.begin("studyspace", false);
+        prefs.putString("term_name", newTermName);
+        prefs.putString("ssid", newSsid);
+        prefs.putString("pass", newPass);
+        if (newServerUrl.length() > 0) prefs.putString("server_url", newServerUrl);
+        prefs.putBool("buzzer_on", newBuzzerOn);
+        prefs.putBool("name_sync", true);
+        prefs.end();
+
+        Serial.println("[CONFIG] Imported preset settings directly from flash (0x670000)!");
+    }
+
+    // 取り込み完了後に先頭1セクタ(4KB)を消去して次回以降の上書きを防ぐ
+    esp_partition_erase_range(part, 0, 4096);
+}
+
 void loadSettingsFromNvs() {
+    importFlashPresetIfPresent();
+
     prefs.begin("studyspace", true);
     savedSsid     = prefs.getString("ssid", "");
     savedPass     = prefs.getString("pass", "");
