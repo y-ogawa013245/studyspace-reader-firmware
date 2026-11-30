@@ -20,6 +20,7 @@
 #include <WiFiMulti.h>
 #include <WebServer.h>
 #include <DNSServer.h>
+#include <ESPmDNS.h>
 #include <Preferences.h>
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
@@ -192,8 +193,8 @@ void runHardwareDiagnostics() {
 
     // 0. 本体設定値の出力
     String wifiStatStr = (WiFi.status() == WL_CONNECTED)
-        ? ("接続済み (" + WiFi.SSID() + " / IP: " + WiFi.localIP().toString() + ")")
-        : (isSetupPortalMode ? "セットアップモード待機中 (192.168.4.1)" : "未接続");
+        ? ("接続済み (" + WiFi.SSID() + " / http://studyspace.local)")
+        : (isSetupPortalMode ? "セットアップモード待機中 (自動ポップアップ / http://studyspace.local)" : "未接続");
     Serial.println("DIAG_ROW|マイコン本体・設定情報|ID: " + deviceId + " / 拠点: " + (terminalName.length() ? terminalName : "(未設定)") + "|O|サーバー: " + serverBaseUrl);
     Serial.println("DIAG_ROW|Wi-Fi ネットワーク|保存SSID: " + (savedSsid.length() ? savedSsid : "(未設定)") + "|" + ((WiFi.status() == WL_CONNECTED) ? "O" : "-") + "|" + wifiStatStr);
 
@@ -527,6 +528,49 @@ void handlePortalSave() {
     ESP.restart();
 }
 
+void registerCaptivePortalRoutes() {
+    webServer.on("/", HTTP_GET, handlePortalRoot);
+    webServer.on("/status", HTTP_GET, handleApiStatus);
+    webServer.on("/test-buzzer", HTTP_POST, handleApiTestBuzzer);
+    webServer.on("/save", HTTP_POST, handlePortalSave);
+
+    // iOS / macOS / iPadOS キャプティブポータル自動起動エンドポイント
+    webServer.on("/hotspot-detect.html", HTTP_GET, handlePortalRoot);
+    webServer.on("/library/test/success.html", HTTP_GET, handlePortalRoot);
+
+    // Android / ChromeOS キャプティブポータル自動起動エンドポイント
+    webServer.on("/generate_204", HTTP_GET, []() {
+        webServer.sendHeader("Location", "http://studyspace.local/", true);
+        webServer.send(302, "text/plain", "");
+    });
+    webServer.on("/gen_204", HTTP_GET, []() {
+        webServer.sendHeader("Location", "http://studyspace.local/", true);
+        webServer.send(302, "text/plain", "");
+    });
+
+    // Windows キャプティブポータル自動起動エンドポイント
+    webServer.on("/connecttest.txt", HTTP_GET, []() {
+        webServer.sendHeader("Location", "http://studyspace.local/", true);
+        webServer.send(302, "text/plain", "");
+    });
+    webServer.on("/ncsi.txt", HTTP_GET, []() {
+        webServer.sendHeader("Location", "http://studyspace.local/", true);
+        webServer.send(302, "text/plain", "");
+    });
+    webServer.on("/redirect", HTTP_GET, []() {
+        webServer.sendHeader("Location", "http://studyspace.local/", true);
+        webServer.send(302, "text/plain", "");
+    });
+    webServer.on("/canonical.html", HTTP_GET, handlePortalRoot);
+    webServer.on("/success.txt", HTTP_GET, handlePortalRoot);
+
+    webServer.onNotFound([]() {
+        // どのドメイン名でアクセスされても http://studyspace.local/ の設定画面へ誘導
+        webServer.sendHeader("Location", "http://studyspace.local/", true);
+        webServer.send(302, "text/plain", "");
+    });
+}
+
 void startSetupPortal() {
     buzzer.stop();
     isSetupPortalMode = true;
@@ -537,16 +581,12 @@ void startSetupPortal() {
     WiFi.softAP(apSsid.c_str());
 
     IPAddress apIp = WiFi.softAPIP();
+    dnsServer.setErrorReplyCode(DNSReplyCode::NoError);
     dnsServer.start(53, "*", apIp);
 
-    webServer.on("/", HTTP_GET, handlePortalRoot);
-    webServer.on("/status", HTTP_GET, handleApiStatus);
-    webServer.on("/test-buzzer", HTTP_POST, handleApiTestBuzzer);
-    webServer.on("/save", HTTP_POST, handlePortalSave);
-    webServer.onNotFound([]() {
-        webServer.sendHeader("Location", String("http://") + WiFi.softAPIP().toString(), true);
-        webServer.send(302, "text/plain", "");
-    });
+    MDNS.begin("studyspace");
+
+    registerCaptivePortalRoutes();
     webServer.begin();
 
     setLedColor(20, 35, 60);
@@ -554,7 +594,8 @@ void startSetupPortal() {
     Serial.println("\n==========================================");
     Serial.println(" [SETUP MODE] スマホWeb設定モード起動中");
     Serial.println("  1. スマホのWi-Fiで「" + apSsid + "」に接続");
-    Serial.println("  2. ブラウザで http://" + apIp.toString() + " を開く");
+    Serial.println("  2. 設定画面が自動でポップアップ表示されます");
+    Serial.println("     (手動で開く場合: http://studyspace.local)");
     Serial.println("==========================================");
 }
 
@@ -915,11 +956,9 @@ void setup() {
 
     setIdleLed();
 
-    // 通常Wi-Fi接続中も同一LAN内のスマホ・PCから http://<IPアドレス> でリアルタイムモニターを開けるようWebサーバーを起動
-    webServer.on("/", HTTP_GET, handlePortalRoot);
-    webServer.on("/status", HTTP_GET, handleApiStatus);
-    webServer.on("/test-buzzer", HTTP_POST, handleApiTestBuzzer);
-    webServer.on("/save", HTTP_POST, handlePortalSave);
+    // 通常Wi-Fi接続中も同一LAN内のスマホ・PCから http://studyspace.local でリアルタイムモニターを開けるようmDNSとWebサーバーを起動
+    MDNS.begin("studyspace");
+    registerCaptivePortalRoutes();
     webServer.begin();
 
     // 4. サーバーへ起動Ping＆拠点名を送信
