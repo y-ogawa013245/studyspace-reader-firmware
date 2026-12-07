@@ -959,7 +959,7 @@ namespace StudySpace
 
             lblGuide = new Label
             {
-                Text = "⏳ 診断テストを実行中です... ブザー音が鳴ったあと、8秒以内にICカードをリーダーにかざしてください。",
+                Text = "⏳ 診断テストを実行中です... ブザー音が鳴ったあと、5秒以内にICカードをリーダーにかざしてください。",
                 Font = new Font("Meiryo UI", 9.5f, FontStyle.Bold),
                 ForeColor = Color.FromArgb(37, 99, 235),
                 Location = new Point(20, 46),
@@ -1138,14 +1138,14 @@ namespace StudySpace
             if (isRunning) return;
             isRunning = true;
             grid.Rows.Clear();
-            SetGuideStatus("⏳ 診断中... ブザー音が鳴ったあと、8秒以内にICカードをリーダーにかざしてください！", Color.FromArgb(37, 99, 235), false);
+            SetGuideStatus("⏳ 診断中... ブザー音が鳴ったあと、5秒以内にICカードをリーダーにかざしてください！", Color.FromArgb(37, 99, 235), false);
 
-            AddOrUpdateRow("USB シリアル通信", "ポート: " + portName + " (115200bps)", "-", "接続確認中 (タイムアウト 10秒)...");
-            AddOrUpdateRow("マイコン本体・設定情報", "取得中...", "-", "待機中 (タイムアウト 10秒)...");
-            AddOrUpdateRow("Wi-Fi ネットワーク", "取得中...", "-", "接続テスト待機中 (タイムアウト 4秒)...");
+            AddOrUpdateRow("USB シリアル通信", "ポート: " + portName + " (115200bps)", "-", "接続確認中...");
+            AddOrUpdateRow("マイコン本体・設定情報", "取得中...", "-", "待機中...");
             AddOrUpdateRow("Unit Buzzer (PORT B 音声テスト)", "PORT B (GPIO 8 / GPIO 7)", "-", "テスト音再生待機中...");
             AddOrUpdateRow("拡張ベース PORT A ＆ NFC通信", "I2C 0x50 (SDA=G38, SCL=G39)", "-", "診断待機中...");
             AddOrUpdateRow("NFC アンテナ電波出力 (13.56MHz)", "FeliCa (NFC-F) モード", "-", "診断待機中...");
+            AddOrUpdateRow("Wi-Fi ネットワーク", "取得中...", "-", "接続確認待機中 (タイムアウト 3.5秒)...");
             AddOrUpdateRow("ICカードかざし読取テスト", "タイムアウト: 5秒間", "-", "⏳ 今すぐリーダーにICカードをかざしてください...");
 
             Thread worker = new Thread(RunWorker);
@@ -1175,7 +1175,7 @@ namespace StudySpace
                     sp.BaseStream.Write(diagBytes, 0, diagBytes.Length);
                     sp.BaseStream.Flush();
 
-                    DateTime deadline = DateTime.Now.AddSeconds(18);
+                    DateTime deadline = DateTime.Now.AddSeconds(20);
                     while (DateTime.Now < deadline)
                     {
                         try
@@ -1188,10 +1188,10 @@ namespace StudySpace
                             if (line.StartsWith("DIAG_ROW|"))
                             {
                                 anyDiagRowReceived = true;
-                                // マイコンから診断行が届き始めたら、カードタッチ待機(5秒)のために残り時間を最低8秒確保する
-                                if ((deadline - DateTime.Now).TotalSeconds < 8)
+                                // マイコンから診断行が届き始めたら、Wi-Fi確認＋カードタッチ待機のために残り時間を最低10秒確保する
+                                if ((deadline - DateTime.Now).TotalSeconds < 10)
                                 {
-                                    deadline = DateTime.Now.AddSeconds(8);
+                                    deadline = DateTime.Now.AddSeconds(10);
                                 }
                                 string[] parts = line.Split('|');
                                 if (parts.Length >= 5)

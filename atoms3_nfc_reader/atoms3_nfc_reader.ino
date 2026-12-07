@@ -61,6 +61,9 @@ bool buzzerEnabled = DEFAULT_BUZZER_ENABLED;
 
 // 動作モード管理
 bool isSetupPortalMode = false;
+bool nfcUnitAdded = false;
+bool nfcInitialized = false;
+bool pendingBootPing = false;
 
 // 連続タッチ防止用ステート
 String lastIdm = "";
@@ -243,47 +246,30 @@ void runHardwareDiagnostics() {
     Serial.println(" [DIAG] ハードウェア接続＆動作テスト開始");
     Serial.println("==========================================");
 
-    // 0. 本体設定値の出力
+    // 0. 本体設定値の出力（即出力）
     Serial.println("DIAG_ROW|マイコン本体・設定情報|ID: " + deviceId + " / 拠点: " + (terminalName.length() ? terminalName : "(未設定)") + "|O|サーバー: " + serverBaseUrl);
 
-    // Wi-Fi 接続テスト（未接続で保存SSIDがある場合は最大4秒だけ接続試行してタイムアウト判定）
-    if (WiFi.status() != WL_CONNECTED && savedSsid.length() > 0) {
-        Serial.println("DIAG_ROW|Wi-Fi ネットワーク|保存SSID: " + savedSsid + "|-|⏳ Wi-Fi 接続テスト中（タイムアウト 4秒）...");
-        WiFi.mode(WIFI_STA);
-        WiFi.setTxPower(WIFI_POWER_15dBm);
-        WiFi.begin(savedSsid.c_str(), savedPass.c_str());
-        unsigned long wStart = millis();
-        while (millis() - wStart < 4000) {
-            if (WiFi.status() == WL_CONNECTED) break;
-            delay(100);
-        }
-    }
-
-    if (WiFi.status() == WL_CONNECTED) {
-        Serial.println("DIAG_ROW|Wi-Fi ネットワーク|保存SSID: " + WiFi.SSID() + "|O|接続成功 (IP: " + WiFi.localIP().toString() + " / http://studyspace.local)");
-    } else if (savedSsid.length() == 0) {
-        Serial.println("DIAG_ROW|Wi-Fi ネットワーク|保存SSID: (未設定)|X|Wi-Fi がまだ設定されていません（インストーラーで設定を書き込んでください）");
-    } else {
-        Serial.println("DIAG_ROW|Wi-Fi ネットワーク|保存SSID: " + savedSsid + "|X|接続タイムアウト（4秒以内に応答なし：2.4GHz帯のSSIDとパスワードを確認してください）");
-    }
-
-    // 1. ブザー鳴動テスト (PORT B: GPIO 8 + GPIO 7)
-    Serial.println("[DIAG 1/3] Unit Buzzer (PORT B) 鳴動テスト開始...");
+    // 1. ブザー鳴動テスト (PORT B: GPIO 8 + GPIO 7) を最速実行
+    Serial.println("[DIAG 1/4] Unit Buzzer (PORT B) 鳴動テスト開始...");
     buzzer.begin(BUZZER_PIN, BUZZER_LEDC_CHANNEL, BUZZER_LEDC_RES_BIT, true);
     buzzer.play(SoundPattern::ENTRY_OK);
     unsigned long bStart = millis();
-    while (millis() - bStart < 400) {
+    while (millis() - bStart < 380) {
         buzzer.update();
         delay(5);
     }
     buzzer.setEnabled(buzzerEnabled);
     Serial.println(String("DIAG_ROW|Unit Buzzer (PORT B 音声テスト)|PORT B (GPIO 8 / GPIO 7) / 設定: ") + (buzzerEnabled ? "ON(有効)" : "OFF(消音)") + "|O|テスト音（ピロリン♪）を再生しました（音が鳴っていれば配線正常）");
 
-    // 2. ST25R3916 (Unit NFC) I2C レジスタ診断（未初期化だった場合はPORT Aで再初期化を試行）
-    Serial.println("[DIAG 2/3] ST25R3916 (Unit NFC) I2C レジスタ診断...");
+    // 2. ST25R3916 (Unit NFC) I2C レジスタ診断をWi-Fi待機より先に即実行（絶対にタイムアウトしない）
+    Serial.println("[DIAG 2/4] ST25R3916 (Unit NFC) I2C レジスタ診断...");
+    if (!nfcInitialized) {
+        initNfcUnit();
+    }
     Wire.beginTransmission(0x50);
     uint8_t i2cErr = Wire.endTransmission();
     if (i2cErr != 0) {
+        nfcInitialized = false;
         initNfcUnit();
         Wire.beginTransmission(0x50);
         i2cErr = Wire.endTransmission();
@@ -320,8 +306,30 @@ void runHardwareDiagnostics() {
         Serial.println("DIAG_ROW|NFC アンテナ電波出力 (13.56MHz)|FeliCa (NFC-F) モード|X|NFCリーダー未接続のため電波出力なし");
     }
 
-    // 3. 5秒間のカードかざしライブテスト（タイムアウト5秒）
-    Serial.println("[DIAG 3/3] 5秒間カード読み取りテスト中... 今すぐリーダーにICカードをかざしてください！");
+    // 3. Wi-Fi 接続状態テスト（すでに接続済みなら0秒で即◯、未接続かつ保存SSIDがある場合のみ最大3.5秒試行）
+    Serial.println("[DIAG 3/4] Wi-Fi 接続状態確認...");
+    if (WiFi.status() != WL_CONNECTED && savedSsid.length() > 0) {
+        Serial.println("DIAG_ROW|Wi-Fi ネットワーク|保存SSID: " + savedSsid + "|-|⏳ Wi-Fi 接続確認中（タイムアウト 3.5秒）...");
+        WiFi.mode(WIFI_STA);
+        WiFi.setTxPower(WIFI_POWER_15dBm);
+        WiFi.begin(savedSsid.c_str(), savedPass.c_str());
+        unsigned long wStart = millis();
+        while (millis() - wStart < 3500) {
+            if (WiFi.status() == WL_CONNECTED) break;
+            delay(100);
+        }
+    }
+
+    if (WiFi.status() == WL_CONNECTED) {
+        Serial.println("DIAG_ROW|Wi-Fi ネットワーク|保存SSID: " + WiFi.SSID() + "|O|接続成功 (IP: " + WiFi.localIP().toString() + " / http://studyspace.local)");
+    } else if (savedSsid.length() == 0) {
+        Serial.println("DIAG_ROW|Wi-Fi ネットワーク|保存SSID: (未設定)|X|Wi-Fi がまだ設定されていません（インストーラーで設定を書き込んでください）");
+    } else {
+        Serial.println("DIAG_ROW|Wi-Fi ネットワーク|保存SSID: " + savedSsid + "|X|接続タイムアウト（3.5秒以内に応答なし：2.4GHz帯のSSIDとパスワードを確認してください）");
+    }
+
+    // 4. 5秒間のカードかざしライブテスト（タイムアウト5秒）
+    Serial.println("[DIAG 4/4] 5秒間カード読み取りテスト中... 今すぐリーダーにICカードをかざしてください！");
     unsigned long scanStart = millis();
     bool cardFound = false;
     while (millis() - scanStart < 5000) {
@@ -695,6 +703,14 @@ void recoverI2cBus(int sdaPin, int sclPin) {
 }
 
 bool initNfcUnit() {
+    if (nfcInitialized) {
+        Wire.beginTransmission(0x50);
+        if (Wire.endTransmission() == 0) {
+            return true;
+        }
+        nfcInitialized = false;
+    }
+
     auto cfg = nfcUnit.config();
     cfg.mode = m5::nfc::NFC::F;
     cfg.vdd_voltage_5V = true; // Grove PORT A は 5V 給電
@@ -712,14 +728,19 @@ bool initNfcUnit() {
         Serial.printf("[NFC] Trying %s...\n", labels[i]);
         Wire.end();
         recoverI2cBus(sdaCandidates[i], sclCandidates[i]);
-        delay(20);
+        delay(15);
         Wire.begin(sdaCandidates[i], sclCandidates[i], 400000U);
         Wire.beginTransmission(0x50);
         if (Wire.endTransmission() == 0) {
-            if (Units.add(nfcUnit, Wire) && Units.begin()) {
-                Serial.printf("[OK] ST25R3916 Unit NFC connected on %s.\n", labels[i]);
-                nfcPortStatus = String("✅ 正常接続 (") + labels[i] + ")";
-                return true;
+            bool addedOk = nfcUnitAdded ? true : Units.add(nfcUnit, Wire);
+            if (addedOk) {
+                nfcUnitAdded = true;
+                if (Units.begin()) {
+                    nfcInitialized = true;
+                    Serial.printf("[OK] ST25R3916 Unit NFC connected on %s.\n", labels[i]);
+                    nfcPortStatus = String("✅ 正常接続 (") + labels[i] + ")";
+                    return true;
+                }
             }
         }
     }
@@ -728,25 +749,43 @@ bool initNfcUnit() {
     Wire.end();
     recoverI2cBus(PORTA_BASE_SDA_PIN, PORTA_BASE_SCL_PIN);
     Wire.begin(PORTA_BASE_SDA_PIN, PORTA_BASE_SCL_PIN, 400000U);
+    nfcInitialized = false;
     nfcPortStatus = "❌ 未検出 (PORT A配線を確認してください)";
     return false;
 }
 
 // ============================================================================
-// Wi-Fi接続（保存済みSSIDを最優先で直接接続し、2.4GHz優先スキャンに対応）
+// Wi-Fi接続（保存済みSSIDを最優先で直接接続し、非同期スキャンでシリアル応答を阻害しない）
 // ============================================================================
 bool tryConnectSingleSsid(const String& targetSsid, const String& targetPass, unsigned long timeoutMs) {
     if (targetSsid.length() == 0) return false;
 
-    Serial.printf("[WIFI] Scanning 2.4GHz channels for SSID: %s...\n", targetSsid.c_str());
-    int n = WiFi.scanNetworks(false, false);
+    Serial.printf("[WIFI] Async scanning 2.4GHz channels for SSID: %s...\n", targetSsid.c_str());
+    WiFi.scanNetworks(true, false); // 非同期スキャンで起動中もシリアル診断に即応答可能にする
+
+    unsigned long scanStart = millis();
+    int n = WIFI_SCAN_RUNNING;
+    while (millis() - scanStart < 3500) {
+        checkSerialConfigCommand();
+        if (digitalRead(BTN_PIN) == LOW) {
+            WiFi.scanDelete();
+            Serial.println("\n[BUTTON] Setup mode requested during boot.");
+            return false;
+        }
+        n = WiFi.scanComplete();
+        if (n >= 0) break;
+        delay(20);
+    }
+
     int bestIdx = -1;
     int bestRssi = -999;
-    for (int i = 0; i < n; i++) {
-        if (WiFi.SSID(i) == targetSsid) {
-            if (WiFi.RSSI(i) > bestRssi) {
-                bestRssi = WiFi.RSSI(i);
-                bestIdx = i;
+    if (n > 0) {
+        for (int i = 0; i < n; i++) {
+            if (WiFi.SSID(i) == targetSsid) {
+                if (WiFi.RSSI(i) > bestRssi) {
+                    bestRssi = WiFi.RSSI(i);
+                    bestIdx = i;
+                }
             }
         }
     }
@@ -1041,20 +1080,21 @@ void setup() {
     Serial.println(" Device ID: " + deviceId);
     Serial.println("==========================================");
 
-    // 起動直後の2秒間、PCインストーラー(setup.exe)からのUSBシリアル初期設定コマンドを優先待機
+    // 起動直後の短いシリアル確認（0.2秒：フラッシュプリセット一括書込対応により高速起動）
     unsigned long serialWaitStart = millis();
-    while (millis() - serialWaitStart < 2000) {
+    while (millis() - serialWaitStart < 200) {
         checkSerialConfigCommand();
         delay(10);
     }
 
     // 起動時に本体ボタン(G41)が押されていたら即座にスマホ設定モードへ移行
     if (digitalRead(BTN_PIN) == LOW) {
+        initNfcUnit();
         startSetupPortal();
         return;
     }
 
-    // 2. PORT A: ST25R3916 (Unit NFC) の初期化（赤・オレンジ点滅中も毎周期自動リトライし、繋がれば自動で通常起動へ進む）
+    // 2. PORT A: ST25R3916 (Unit NFC) を最優先で初期化（リセット後1秒未満でNFC準備完了）
     while (!initNfcUnit()) {
         Serial.println("[ERROR] ST25R3916 Unit NFC (U216) が見つかりません。自動再接続を試行中...");
         for (int cycle = 0; cycle < 3; cycle++) {
@@ -1084,8 +1124,8 @@ void setup() {
     registerCaptivePortalRoutes();
     webServer.begin();
 
-    // 4. サーバーへ起動Ping＆拠点名を送信
-    sendPingToServer();
+    // 4. サーバーへの初回起動Pingはloop()の初回に実行（起動直後のNFC反応と診断コマンド応答を最優先にする）
+    pendingBootPing = true;
 }
 
 // ============================================================================
@@ -1096,8 +1136,14 @@ void loop() {
     buzzer.update();
     updateLedState();
 
-    // PCのワンクリックインストーラー(setup.exe)からのUSBシリアル初期設定コマンドを監視
+    // PCのワンクリックインストーラー(setup.exe)からのUSBシリアル初期設定・診断コマンドを最優先監視
     checkSerialConfigCommand();
+
+    // 初回起動Ping（診断コマンドより後に実行し、テストのタイムアウトを防止）
+    if (pendingBootPing && !isSetupPortalMode && WiFi.status() == WL_CONNECTED) {
+        pendingBootPing = false;
+        sendPingToServer();
+    }
 
     // スマホWeb設定モード中・通常Wi-Fi稼働中ともにWebモニターリクエストを処理
     if (isSetupPortalMode) {
