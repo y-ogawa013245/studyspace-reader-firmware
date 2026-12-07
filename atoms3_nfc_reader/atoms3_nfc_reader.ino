@@ -74,6 +74,7 @@ String uiLastIdm = "";
 String uiLastResult = "待機中（ICカードをかざすとここにリアルタイム表示されます）";
 unsigned long uiTouchSeq = 0;
 String nfcPortStatus = "未初期化";
+String cachedSsidOptions = "";
 
 // 非ブロッキングLED状態管理
 unsigned long ledHoldUntilMs = 0;
@@ -462,16 +463,31 @@ void handleApiTestBuzzer() {
     webServer.send(200, "application/json; charset=utf-8", "{\"status\":\"ok\"}");
 }
 
-void handlePortalRoot() {
-    int n = WiFi.scanNetworks();
-    String ssidOptions = "";
+void refreshCachedSsidOptions() {
+    int n = WiFi.scanNetworks(false, false);
+    String opts = "";
     for (int i = 0; i < n; ++i) {
         String s = WiFi.SSID(i);
-        if (s.length() > 0) {
+        if (s.length() > 0 && !s.startsWith(SETUP_AP_SSID_PREFIX)) {
             String escaped = escapeHtml(s);
-            ssidOptions += "<option value=\"" + escaped + "\">" + escaped + " (" + String(WiFi.RSSI(i)) + " dBm)</option>";
+            opts += "<option value=\"" + escaped + "\">" + escaped + " (" + String(WiFi.RSSI(i)) + " dBm)</option>";
         }
     }
+    WiFi.scanDelete();
+    cachedSsidOptions = opts;
+}
+
+void handlePortalRescan() {
+    refreshCachedSsidOptions();
+    webServer.sendHeader("Location", "/", true);
+    webServer.send(302, "text/plain", "");
+}
+
+void handlePortalRoot() {
+    // 重要：ここで WiFi.scanNetworks() を呼ぶと SoftAP の電波が約3秒途切れて
+    // iOS/Android の自動ポップアップ（キャプティブポータル）がタイムアウトするため、
+    // 事前キャッシュ済みの cachedSsidOptions を使用して即座に（数msで）HTMLを返す。
+    String ssidOptions = cachedSsidOptions;
 
     String html = R"rawliteral(<!DOCTYPE html>
 <html lang="ja">
@@ -518,7 +534,7 @@ void handlePortalRoot() {
     <label>① 拠点・設置場所名（所属名）</label>
     <input type="text" name="term_name" value=")rawliteral" + escapeHtml(terminalName) + R"rawliteral(" placeholder="例: 那覇校 1F自習室 / StudySpace長田校" required>
 
-    <label>② Wi-Fi SSID（検出された2.4GHz電波から選択 または 手入力）</label>
+    <label>② Wi-Fi SSID（検出された2.4GHz電波から選択 または 手入力） <a href="/rescan" style="color:#38bdf8;font-size:0.75rem;margin-left:6px;text-decoration:none;">🔄 再スキャン</a></label>
     <select onchange="if(this.value) document.getElementById('ssid_input').value=this.value;">
       <option value="">▼ 検出された2.4GHz Wi-Fiから選ぶ...</option>
       )rawliteral" + ssidOptions + R"rawliteral(
@@ -571,6 +587,9 @@ pollStatus();
 </body>
 </html>)rawliteral";
 
+    webServer.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+    webServer.sendHeader("Pragma", "no-cache");
+    webServer.sendHeader("Expires", "-1");
     webServer.send(200, "text/html; charset=utf-8", html);
 }
 
@@ -615,52 +634,79 @@ void handlePortalSave() {
     ESP.restart();
 }
 
+void sendCaptivePortalRedirect() {
+    // iOS / Android / Windows が最も確実に自動ポップアップ（ログイン画面起動）を行う
+    // 302 Found ＋ ドメイン名（DNSサーバーが 192.168.4.1 に解決）への即座リダイレクト
+    webServer.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+    webServer.sendHeader("Pragma", "no-cache");
+    webServer.sendHeader("Expires", "-1");
+    webServer.sendHeader("Location", "http://setup.studyspace.com/", true);
+    webServer.send(302, "text/plain", "");
+}
+
 void registerCaptivePortalRoutes() {
     webServer.on("/", HTTP_GET, handlePortalRoot);
+    webServer.on("/rescan", HTTP_GET, handlePortalRescan);
     webServer.on("/status", HTTP_GET, handleApiStatus);
     webServer.on("/test-buzzer", HTTP_POST, handleApiTestBuzzer);
     webServer.on("/save", HTTP_POST, handlePortalSave);
 
     // iOS / macOS / iPadOS キャプティブポータル自動起動エンドポイント
-    // iOSは "Success" 以外のHTMLが 200 OK で返ると即座に設定シートを自動ポップアップする
-    webServer.on("/hotspot-detect.html", HTTP_GET, handlePortalRoot);
-    webServer.on("/library/test/success.html", HTTP_GET, handlePortalRoot);
+    webServer.on("/hotspot-detect.html", HTTP_GET, sendCaptivePortalRedirect);
+    webServer.on("/library/test/success.html", HTTP_GET, sendCaptivePortalRedirect);
 
     // Android / ChromeOS キャプティブポータル自動起動エンドポイント
-    // 204 ではなく 200 OK で直接設定画面HTMLを返す（または http://setup.studyspace.com/ へ誘導）
-    webServer.on("/generate_204", HTTP_GET, handlePortalRoot);
-    webServer.on("/gen_204", HTTP_GET, handlePortalRoot);
-    webServer.on("/mobile/status.php", HTTP_GET, handlePortalRoot);
+    webServer.on("/generate_204", HTTP_GET, sendCaptivePortalRedirect);
+    webServer.on("/gen_204", HTTP_GET, sendCaptivePortalRedirect);
+    webServer.on("/mobile/status.php", HTTP_GET, sendCaptivePortalRedirect);
 
     // Windows / Firefox キャプティブポータル自動起動エンドポイント
-    webServer.on("/connecttest.txt", HTTP_GET, []() {
-        webServer.sendHeader("Location", "http://setup.studyspace.com/", true);
-        webServer.send(302, "text/plain", "");
-    });
-    webServer.on("/ncsi.txt", HTTP_GET, handlePortalRoot);
-    webServer.on("/redirect", HTTP_GET, handlePortalRoot);
-    webServer.on("/canonical.html", HTTP_GET, handlePortalRoot);
-    webServer.on("/success.txt", HTTP_GET, handlePortalRoot);
+    webServer.on("/connecttest.txt", HTTP_GET, sendCaptivePortalRedirect);
+    webServer.on("/ncsi.txt", HTTP_GET, sendCaptivePortalRedirect);
+    webServer.on("/redirect", HTTP_GET, sendCaptivePortalRedirect);
+    webServer.on("/canonical.html", HTTP_GET, sendCaptivePortalRedirect);
+    webServer.on("/success.txt", HTTP_GET, sendCaptivePortalRedirect);
     webServer.on("/favicon.ico", HTTP_GET, []() {
         webServer.send(204, "text/plain", "");
     });
 
     webServer.onNotFound([]() {
-        // どのURLやドメイン名でアクセスされてもその場で設定画面を直接表示（リダイレクトループや.local解決失敗を完全防止）
-        handlePortalRoot();
+        if (!isSetupPortalMode) {
+            handlePortalRoot();
+            return;
+        }
+        String host = webServer.hostHeader();
+        host.toLowerCase();
+        if (host.startsWith("setup.studyspace.com") || host.startsWith("studyspace.local") || host.startsWith(WiFi.softAPIP().toString())) {
+            handlePortalRoot();
+        } else {
+            sendCaptivePortalRedirect();
+        }
     });
 }
 
 void startSetupPortal() {
     buzzer.stop();
+    webServer.stop();
     isSetupPortalMode = true;
     WiFi.disconnect(true);
+    delay(50);
+
+    // SoftAP起動前にSTAモードで1回だけ2.4GHz Wi-Fiをスキャンしてキャッシュしておく
+    // （SoftAP稼働中にスキャンするとスマホとの通信が途切れて自動ポップアップが失敗するため）
+    WiFi.mode(WIFI_STA);
+    refreshCachedSsidOptions();
+
     WiFi.mode(WIFI_AP_STA);
+    IPAddress apIp(192, 168, 4, 1);
+    IPAddress netMask(255, 255, 255, 0);
+    WiFi.softAPConfig(apIp, apIp, netMask);
 
     String apSsid = String(SETUP_AP_SSID_PREFIX) + deviceId.substring(deviceId.length() - 4);
     WiFi.softAP(apSsid.c_str());
+    delay(100);
 
-    IPAddress apIp = WiFi.softAPIP();
+    dnsServer.setTTL(300);
     dnsServer.setErrorReplyCode(DNSReplyCode::NoError);
     dnsServer.start(53, "*", apIp);
 
@@ -674,8 +720,7 @@ void startSetupPortal() {
     Serial.println("\n==========================================");
     Serial.println(" [SETUP MODE] スマホWeb設定モード起動中");
     Serial.println("  1. スマホのWi-Fiで「" + apSsid + "」に接続");
-    Serial.println("  2. 設定画面が自動でポップアップ表示されます");
-    Serial.println("     (手動で開く場合: http://studyspace.local)");
+    Serial.println("  2. 設定画面 (http://setup.studyspace.com) が自動でポップアップします");
     Serial.println("==========================================");
 }
 
