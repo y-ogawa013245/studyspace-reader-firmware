@@ -25,6 +25,7 @@
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
 #include <esp_partition.h>
+#include <esp_netif.h>
 
 // M5Stack公式統合ライブラリ & Unit NFC (ST25R3916) ライブラリ
 #define USING_UNIT_NFC
@@ -478,8 +479,15 @@ void refreshCachedSsidOptions() {
 }
 
 void handlePortalRescan() {
+    if (isSetupPortalMode) {
+        WiFi.mode(WIFI_AP_STA);
+        delay(50);
+    }
     refreshCachedSsidOptions();
-    webServer.sendHeader("Location", "/", true);
+    if (isSetupPortalMode) {
+        WiFi.mode(WIFI_AP);
+    }
+    webServer.sendHeader("Location", "http://192.168.4.1/", true);
     webServer.send(302, "text/plain", "");
 }
 
@@ -634,18 +642,28 @@ void handlePortalSave() {
     ESP.restart();
 }
 
+// RFC 8910 (DHCP Option 114) 用グローバル定数（esp_netif_dhcps_option はポインタ参照を保持するため静的領域が必須）
+static const char* CAPTIVE_PORTAL_API_URI = "http://192.168.4.1/capport";
+
+// RFC 8908 Captive Portal API (iOS 14+ / Android 11+ 公式ポップアップ検知JSON)
+void handleCaptivePortalApi() {
+    webServer.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+    webServer.send(200, "application/captive+json", "{\"captive\":true,\"user-portal-url\":\"http://192.168.4.1/\"}");
+}
+
 void sendCaptivePortalRedirect() {
-    // iOS / Android / Windows が最も確実に自動ポップアップ（ログイン画面起動）を行う
-    // 302 Found ＋ ドメイン名（DNSサーバーが 192.168.4.1 に解決）への即座リダイレクト
+    // 重要：最新スマホの HTTPS自動アップグレード や 4G/5G回線逃避 を防ぐため、
+    // 302 リダイレクト先は必ずローカルIP (http://192.168.4.1/) を指定する
     webServer.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
     webServer.sendHeader("Pragma", "no-cache");
     webServer.sendHeader("Expires", "-1");
-    webServer.sendHeader("Location", "http://setup.studyspace.com/", true);
-    webServer.send(302, "text/plain", "");
+    webServer.sendHeader("Location", "http://192.168.4.1/", true);
+    webServer.send(302, "text/html", "<html><head><meta http-equiv='refresh' content='0;url=http://192.168.4.1/'></head><body>Redirecting...</body></html>");
 }
 
 void registerCaptivePortalRoutes() {
     webServer.on("/", HTTP_GET, handlePortalRoot);
+    webServer.on("/capport", HTTP_GET, handleCaptivePortalApi);
     webServer.on("/rescan", HTTP_GET, handlePortalRescan);
     webServer.on("/status", HTTP_GET, handleApiStatus);
     webServer.on("/test-buzzer", HTTP_POST, handleApiTestBuzzer);
@@ -677,7 +695,7 @@ void registerCaptivePortalRoutes() {
         }
         String host = webServer.hostHeader();
         host.toLowerCase();
-        if (host.startsWith("setup.studyspace.com") || host.startsWith("studyspace.local") || host.startsWith(WiFi.softAPIP().toString())) {
+        if (host.startsWith("192.168.4.1") || host.startsWith("studyspace.local")) {
             handlePortalRoot();
         } else {
             sendCaptivePortalRedirect();
@@ -689,22 +707,40 @@ void startSetupPortal() {
     buzzer.stop();
     webServer.stop();
     isSetupPortalMode = true;
+    WiFi.setAutoReconnect(false);
     WiFi.disconnect(true);
     delay(50);
 
     // SoftAP起動前にSTAモードで1回だけ2.4GHz Wi-Fiをスキャンしてキャッシュしておく
-    // （SoftAP稼働中にスキャンするとスマホとの通信が途切れて自動ポップアップが失敗するため）
     WiFi.mode(WIFI_STA);
     refreshCachedSsidOptions();
 
-    WiFi.mode(WIFI_AP_STA);
+    // Arduino-ESP32 v3.x 鉄則：純粋な WIFI_AP モードで softAPConfig を softAP より先に実行
+    WiFi.mode(WIFI_AP);
     IPAddress apIp(192, 168, 4, 1);
     IPAddress netMask(255, 255, 255, 0);
     WiFi.softAPConfig(apIp, apIp, netMask);
 
     String apSsid = String(SETUP_AP_SSID_PREFIX) + deviceId.substring(deviceId.length() - 4);
     WiFi.softAP(apSsid.c_str());
-    delay(100);
+    delay(150);
+
+    // RFC 8910 (DHCP Option 114: Captive Portal URI) を DHCPサーバーへ設定（iOS / Android 公式自動検知）
+#ifdef ESP_NETIF_CAPTIVEPORTAL_URI
+    esp_netif_t* apNetif = esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
+    if (apNetif != nullptr) {
+        esp_netif_dhcps_stop(apNetif);
+        esp_err_t optErr = esp_netif_dhcps_option(
+            apNetif,
+            ESP_NETIF_OP_SET,
+            ESP_NETIF_CAPTIVEPORTAL_URI,
+            (void*)CAPTIVE_PORTAL_API_URI,
+            strlen(CAPTIVE_PORTAL_API_URI)
+        );
+        esp_netif_dhcps_start(apNetif);
+        Serial.printf("[PORTAL] DHCP Option 114 (RFC 8910) set: %s (err=0x%x)\n", CAPTIVE_PORTAL_API_URI, (int)optErr);
+    }
+#endif
 
     dnsServer.setTTL(300);
     dnsServer.setErrorReplyCode(DNSReplyCode::NoError);
@@ -720,7 +756,8 @@ void startSetupPortal() {
     Serial.println("\n==========================================");
     Serial.println(" [SETUP MODE] スマホWeb設定モード起動中");
     Serial.println("  1. スマホのWi-Fiで「" + apSsid + "」に接続");
-    Serial.println("  2. 設定画面 (http://setup.studyspace.com) が自動でポップアップします");
+    Serial.println("  2. 設定画面が自動でポップアップ（または通知）されます");
+    Serial.println("     (手動で開く場合: http://192.168.4.1)");
     Serial.println("==========================================");
 }
 
@@ -1190,9 +1227,12 @@ void loop() {
         sendPingToServer();
     }
 
-    // スマホWeb設定モード中・通常Wi-Fi稼働中ともにWebモニターリクエストを処理
+    // スマホWeb設定モード中・通常Wi-Fi稼働中ともにWebモニターリクエストを高頻度で処理
+    // （設定モード中はDNSクエリを取りこぼさないよう複数回処理する）
     if (isSetupPortalMode) {
-        dnsServer.processNextRequest();
+        for (int d = 0; d < 5; d++) {
+            dnsServer.processNextRequest();
+        }
     }
     webServer.handleClient();
 
@@ -1217,8 +1257,13 @@ void loop() {
         }
     }
 
-    // NFCカードのポーリング検出
-    String detectedIdm = pollNfcCardIdm();
+    // NFCカードのポーリング検出（設定モード中はDNS/HTTP応答を最優先にするため200msおきに間引く）
+    static unsigned long lastPortalNfcPollMs = 0;
+    String detectedIdm = "";
+    if (!isSetupPortalMode || (millis() - lastPortalNfcPollMs >= 200)) {
+        lastPortalNfcPollMs = millis();
+        detectedIdm = pollNfcCardIdm();
+    }
 
     if (detectedIdm.length() > 0) {
         unsigned long now = millis();
@@ -1251,5 +1296,5 @@ void loop() {
         }
     }
 
-    delay(15);
+    delay(isSetupPortalMode ? 2 : 15);
 }
