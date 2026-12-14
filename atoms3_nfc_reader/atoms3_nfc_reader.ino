@@ -24,6 +24,7 @@
 #include <Preferences.h>
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
+#include <Update.h>
 #include <esp_partition.h>
 #include <esp_netif.h>
 
@@ -65,6 +66,17 @@ bool isSetupPortalMode = false;
 bool nfcUnitAdded = false;
 bool nfcInitialized = false;
 bool pendingBootPing = false;
+
+// 無線ファームウェア更新 (OTA) 状態管理（NVS保存）
+String otaLatestVer = "";
+String otaLatestBuilt = "";
+String otaLatestUrl = "";
+String otaCheckMsg = "未確認（校舎Wi-Fi接続中に自動で最新情報を確認します）";
+String otaLastStatus = "";
+int otaPendingAction = 0; // 0:なし, 1:再確認して設定モードへ戻る, 2:GitHubから最新を更新
+bool pendingInitialOtaCheck = false;
+unsigned long bootCompleteMs = 0;
+unsigned long lastBgOtaCheckMs = 0;
 
 // 連続タッチ防止用ステート
 String lastIdm = "";
@@ -201,6 +213,12 @@ void loadSettingsFromNvs() {
     terminalName  = prefs.getString("term_name", DEFAULT_TERMINAL_NAME);
     nameNeedSync  = prefs.getBool("name_sync", false);
     buzzerEnabled = prefs.getBool("buzzer_on", DEFAULT_BUZZER_ENABLED);
+    otaLatestVer     = prefs.getString("ota_latest", "");
+    otaLatestBuilt   = prefs.getString("ota_built", "");
+    otaLatestUrl     = prefs.getString("ota_url", "");
+    otaCheckMsg      = prefs.getString("ota_chk_msg", "未確認（校舎Wi-Fi接続中に自動で最新情報を確認します）");
+    otaLastStatus    = prefs.getString("ota_status", "");
+    otaPendingAction = prefs.getInt("ota_action", 0);
     prefs.end();
 
     if (serverBaseUrl.endsWith("/")) {
@@ -208,10 +226,14 @@ void loadSettingsFromNvs() {
     }
 
     Serial.println("[CONFIG] Loaded from NVS:");
+    Serial.println("  - Firmware Ver  : " + String(FIRMWARE_VERSION));
     Serial.println("  - Terminal Name : " + (terminalName.length() ? terminalName : "(未指定)"));
     Serial.println("  - Saved SSID    : " + (savedSsid.length() ? savedSsid : "(未指定)"));
     Serial.println("  - Server URL    : " + serverBaseUrl);
     Serial.println("  - Buzzer Sound  : " + String(buzzerEnabled ? "ON (有効)" : "OFF (ブザー未装着/消音)"));
+    if (otaPendingAction != 0) {
+        Serial.printf("  - OTA Pending   : %d\n", otaPendingAction);
+    }
 }
 
 // ============================================================================
@@ -234,6 +256,301 @@ String escapeJson(const String& input) {
 }
 
 // ============================================================================
+// 無線ファームウェア更新 (GitHub Releases 経由 OTA)
+// ・クロスドメイン302リダイレクトを安全に自前追従
+// ・更新は裏側OTAパーティションへ書き込み、検証成功後にのみ切り替え（文鎮化防止）
+// ============================================================================
+String extractJsonString(const String& json, const String& key) {
+    String pattern = "\"" + key + "\"";
+    int keyIdx = json.indexOf(pattern);
+    if (keyIdx < 0) return "";
+    int colonIdx = json.indexOf(':', keyIdx + pattern.length());
+    if (colonIdx < 0) return "";
+    int qStart = json.indexOf('"', colonIdx + 1);
+    if (qStart < 0) return "";
+    String val = "";
+    bool escaped = false;
+    for (int i = qStart + 1; i < (int)json.length(); i++) {
+        char c = json.charAt(i);
+        if (escaped) {
+            val += c;
+            escaped = false;
+        } else if (c == '\\') {
+            escaped = true;
+        } else if (c == '"') {
+            return val;
+        } else {
+            val += c;
+        }
+    }
+    return "";
+}
+
+int httpGetFollowRedirects(HTTPClient& http, WiFiClientSecure& secureClient, const String& initialUrl, int timeoutMs, bool blinkCyan, int maxRedirects = 5) {
+    String currentUrl = initialUrl;
+    for (int hop = 0; hop <= maxRedirects; hop++) {
+        if (blinkCyan) {
+            setLedColor(0, (hop % 2 == 0) ? 45 : 15, (hop % 2 == 0) ? 55 : 25);
+        }
+        http.end();
+        secureClient.stop();
+        secureClient.setInsecure();
+        secureClient.setTimeout((timeoutMs + 999) / 1000);
+
+        if (!http.begin(secureClient, currentUrl)) {
+            Serial.println("[OTA] http.begin failed: " + currentUrl);
+            return -1;
+        }
+        http.setTimeout(timeoutMs);
+        http.setConnectTimeout(timeoutMs);
+#ifdef HTTPC_DISABLE_REDIRECTS
+        http.setFollowRedirects(HTTPC_DISABLE_REDIRECTS);
+#endif
+        http.addHeader("User-Agent", "StudySpace-ATOMS3/" FIRMWARE_VERSION);
+        http.addHeader("Accept", "*/*");
+        const char* headerKeys[] = { "Location", "location" };
+        http.collectHeaders(headerKeys, 2);
+
+        int code = http.GET();
+        if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+            String loc = http.header("Location");
+            if (loc.length() == 0) loc = http.header("location");
+            loc.trim();
+            if (loc.length() == 0) {
+                http.end();
+                return code;
+            }
+            if (loc.startsWith("/")) {
+                int schemeEnd = currentUrl.indexOf("://");
+                int hostEnd = (schemeEnd >= 0) ? currentUrl.indexOf('/', schemeEnd + 3) : -1;
+                String origin = (hostEnd >= 0) ? currentUrl.substring(0, hostEnd) : currentUrl;
+                loc = origin + loc;
+            }
+            Serial.printf("[OTA] Redirect (%d) -> %s\n", code, loc.c_str());
+            currentUrl = loc;
+            continue;
+        }
+        return code;
+    }
+    http.end();
+    return -2; // リダイレクト上限超過
+}
+
+bool checkLatestFirmwareVersion(int timeoutMs = 8000, bool blinkLed = false) {
+    if (WiFi.status() != WL_CONNECTED) {
+        Serial.println("[OTA] Wi-Fi未接続のため最新バージョン確認をスキップしました。");
+        return false;
+    }
+
+    Serial.println("[OTA] GitHubから最新バージョンを確認中: " + String(OTA_VERSION_URL));
+    if (blinkLed) {
+        setLedColor(0, 45, 55); // 水色点灯：確認中
+    }
+
+    WiFiClientSecure secureClient;
+    HTTPClient http;
+    int httpCode = httpGetFollowRedirects(http, secureClient, String(OTA_VERSION_URL), timeoutMs, blinkLed);
+
+    if (httpCode != 200) {
+        String errMsg = (httpCode == 404)
+            ? "⚠️ 公開中の更新情報(version.json)がまだ見つかりません"
+            : ("⚠️ 最新版の確認に失敗しました (HTTP " + String(httpCode) + ")");
+        Serial.println("[OTA] Check failed: " + errMsg);
+        otaCheckMsg = errMsg;
+        prefs.begin("studyspace", false);
+        prefs.putString("ota_chk_msg", otaCheckMsg);
+        prefs.end();
+        http.end();
+        return false;
+    }
+
+    String body = http.getString();
+    http.end();
+
+    String ver = extractJsonString(body, "version");
+    String built = extractJsonString(body, "built_at");
+    String url = extractJsonString(body, "url");
+    ver.trim();
+    built.trim();
+    url.trim();
+
+    if (ver.length() == 0) {
+        otaCheckMsg = "⚠️ バージョン情報の解析に失敗しました";
+        prefs.begin("studyspace", false);
+        prefs.putString("ota_chk_msg", otaCheckMsg);
+        prefs.end();
+        return false;
+    }
+
+    otaLatestVer = ver;
+    otaLatestBuilt = built;
+    otaLatestUrl = (url.length() > 0) ? url : String(OTA_BINARY_URL);
+    if (otaLatestVer == String(FIRMWARE_VERSION)) {
+        otaCheckMsg = "✅ 確認済み：最新バージョンです";
+    } else {
+        otaCheckMsg = "🆕 新しいバージョンが公開されています！";
+    }
+
+    prefs.begin("studyspace", false);
+    prefs.putString("ota_latest", otaLatestVer);
+    prefs.putString("ota_built", otaLatestBuilt);
+    prefs.putString("ota_url", otaLatestUrl);
+    prefs.putString("ota_chk_msg", otaCheckMsg);
+    prefs.end();
+
+    Serial.printf("[OTA] Latest=%s (Current=%s) Built=%s\n",
+                  otaLatestVer.c_str(), FIRMWARE_VERSION, otaLatestBuilt.c_str());
+    return true;
+}
+
+void saveOtaStatus(const String& statusMsg) {
+    otaLastStatus = statusMsg;
+    prefs.begin("studyspace", false);
+    prefs.putString("ota_status", otaLastStatus);
+    prefs.end();
+    Serial.println("[OTA] Status: " + statusMsg);
+}
+
+bool performFirmwareOtaUpdate() {
+    if (WiFi.status() != WL_CONNECTED) {
+        saveOtaStatus("❌ 更新失敗：校舎のWi-Fiに接続できませんでした");
+        return false;
+    }
+
+    Serial.println("\n==========================================");
+    Serial.println(" [OTA] 無線ファームウェア更新を開始します");
+    Serial.println("==========================================");
+    setLedColor(0, 45, 55);
+
+    // 最新のメタ情報を確認（失敗しても既定の firmware_app.bin URL で続行）
+    checkLatestFirmwareVersion(8000, true);
+    String targetUrl = (otaLatestUrl.length() > 0) ? otaLatestUrl : String(OTA_BINARY_URL);
+    String targetVer = (otaLatestVer.length() > 0) ? otaLatestVer : String("最新版");
+
+    Serial.println("[OTA] Downloading binary: " + targetUrl);
+    WiFiClientSecure secureClient;
+    HTTPClient http;
+    int httpCode = httpGetFollowRedirects(http, secureClient, targetUrl, 15000, true);
+
+    if (httpCode != 200) {
+        http.end();
+        saveOtaStatus("❌ ダウンロード失敗 (HTTP " + String(httpCode) + ")");
+        buzzer.play(SoundPattern::WARNING_ERROR);
+        return false;
+    }
+
+    int contentLength = http.getSize();
+    Serial.printf("[OTA] Firmware binary size: %d bytes\n", contentLength);
+    if (contentLength <= 100000) {
+        http.end();
+        saveOtaStatus("❌ ファイルサイズが不正です (" + String(contentLength) + " bytes)");
+        buzzer.play(SoundPattern::WARNING_ERROR);
+        return false;
+    }
+
+    if (!Update.begin((size_t)contentLength, U_FLASH)) {
+        String err = String(Update.errorString());
+        http.end();
+        saveOtaStatus("❌ 書き込み領域の確保に失敗: " + err);
+        buzzer.play(SoundPattern::WARNING_ERROR);
+        return false;
+    }
+
+    WiFiClient* stream = http.getStreamPtr();
+    uint8_t buf[2048];
+    size_t written = 0;
+    unsigned long lastDataMs = millis();
+    unsigned long lastBlinkMs = millis();
+    bool ledToggle = false;
+    int lastLoggedPct = -1;
+
+    while (written < (size_t)contentLength) {
+        size_t avail = stream->available();
+        if (avail > 0) {
+            size_t toRead = (avail > sizeof(buf)) ? sizeof(buf) : avail;
+            int readLen = stream->readBytes(buf, toRead);
+            if (readLen > 0) {
+                size_t w = Update.write(buf, (size_t)readLen);
+                if (w != (size_t)readLen) {
+                    String err = String(Update.errorString());
+                    Update.abort();
+                    http.end();
+                    saveOtaStatus("❌ フラッシュ書き込み中にエラー: " + err);
+                    buzzer.play(SoundPattern::WARNING_ERROR);
+                    return false;
+                }
+                written += w;
+                lastDataMs = millis();
+
+                int pct = (int)((written * 100ULL) / (size_t)contentLength);
+                if (pct / 10 != lastLoggedPct / 10) {
+                    lastLoggedPct = pct;
+                    Serial.printf("[OTA] Progress: %d%% (%u / %d bytes)\n", pct, (unsigned)written, contentLength);
+                }
+            }
+        } else {
+            if (!stream->connected() && written < (size_t)contentLength) {
+                break;
+            }
+            if (millis() - lastDataMs > 15000) {
+                Update.abort();
+                http.end();
+                saveOtaStatus("❌ ダウンロードが途中でタイムアウトしました（元の版で起動します）");
+                buzzer.play(SoundPattern::WARNING_ERROR);
+                return false;
+            }
+            delay(5);
+        }
+
+        // 更新中ランプ：水色 ⇄ 紫 を交互に高速点滅
+        if (millis() - lastBlinkMs >= 140) {
+            lastBlinkMs = millis();
+            ledToggle = !ledToggle;
+            if (ledToggle) {
+                setLedColor(0, 45, 55);
+            } else {
+                setLedColor(35, 0, 45);
+            }
+        }
+        yield();
+    }
+
+    http.end();
+
+    if (written != (size_t)contentLength) {
+        Update.abort();
+        saveOtaStatus("❌ 受信サイズが不足しています (" + String((unsigned)written) + "/" + String(contentLength) + ")");
+        buzzer.play(SoundPattern::WARNING_ERROR);
+        return false;
+    }
+
+    if (!Update.end(true)) {
+        String err = String(Update.errorString());
+        Update.abort();
+        saveOtaStatus("❌ 更新の最終検証に失敗: " + err);
+        buzzer.play(SoundPattern::WARNING_ERROR);
+        return false;
+    }
+
+    Serial.println("[OTA] ✅ ファームウェア書き換え完了！新しい版で再起動します...");
+    saveOtaStatus("✅ " + targetVer + " へ更新完了しました！");
+    prefs.begin("studyspace", false);
+    prefs.putString("ota_chk_msg", "✅ 確認済み：最新バージョンです");
+    prefs.end();
+
+    buzzer.begin(BUZZER_PIN, BUZZER_LEDC_CHANNEL, BUZZER_LEDC_RES_BIT, buzzerEnabled);
+    buzzer.play(SoundPattern::ENTRY_OK);
+    setLedColor(0, 60, 0);
+    unsigned long waitDone = millis();
+    while (millis() - waitDone < 700) {
+        buzzer.update();
+        delay(10);
+    }
+    ESP.restart();
+    return true;
+}
+
+// ============================================================================
 // PCからのハードウェア一括診断コマンド (STUDYSPACE_DIAG / STUDYSPACE_TEST)
 // 1. ブザー (PORT B/C: GPIO 8, 7, 6, 5) の鳴動テスト
 // 2. 拡張ベース PORT A & ST25R3916 (Unit NFC) のI2Cレジスタ・RF電波状態診断
@@ -249,7 +566,7 @@ void runHardwareDiagnostics() {
     Serial.println("==========================================");
 
     // 0. 本体設定値の出力（即出力）
-    Serial.println("DIAG_ROW|マイコン本体・設定情報|ID: " + deviceId + " / 拠点: " + (terminalName.length() ? terminalName : "(未設定)") + "|O|サーバー: " + serverBaseUrl);
+    Serial.println("DIAG_ROW|マイコン本体・設定情報|ID: " + deviceId + " / Ver: " + String(FIRMWARE_VERSION) + " / 拠点: " + (terminalName.length() ? terminalName : "(未設定)") + "|O|サーバー: " + serverBaseUrl);
 
     // 1. ブザー鳴動テスト (PORT B: GPIO 8 + GPIO 7) を最速実行
     Serial.println("[DIAG 1/4] Unit Buzzer (PORT B) 鳴動テスト開始...");
@@ -534,7 +851,7 @@ void handlePortalRoot() {
 </div>
 
 <div class="card">
-  <div class="badge">ID: )rawliteral" + escapeHtml(deviceId) + R"rawliteral(</div>
+  <div class="badge">ID: )rawliteral" + escapeHtml(deviceId) + R"rawliteral( / Ver: )rawliteral" + escapeHtml(String(FIRMWARE_VERSION)) + R"rawliteral(</div>
   <h1>StudySpace カードリーダー設定</h1>
   <p class="sub">設置する拠点名（校舎・教室名）と2.4GHz帯Wi-Fiを設定します。</p>
 
@@ -564,6 +881,24 @@ void handlePortalRoot() {
 
     <button type="submit">設定を保存して再起動</button>
   </form>
+</div>
+
+<div class="card" style="border-color: rgba(168,85,247,0.45);">
+  <h2 style="color:#c084fc;">🔄 ファームウェア更新（無線アップデート）</h2>
+  <div class="mon-row"><span>現在のバージョン:</span><strong style="font-family:monospace;color:#f8fafc;">)rawliteral" + escapeHtml(String(FIRMWARE_VERSION)) + R"rawliteral(</strong></div>
+  <div class="mon-row"><span>公開中の最新版:</span><strong style="font-family:monospace;color:)rawliteral" + String((otaLatestVer.length() > 0 && otaLatestVer != String(FIRMWARE_VERSION)) ? "#fbbf24" : "#34d399") + R"rawliteral(;">)rawliteral" + escapeHtml(otaLatestVer.length() > 0 ? otaLatestVer : String("未確認")) + R"rawliteral(</strong></div>
+  )rawliteral" + (otaLatestBuilt.length() > 0 ? (String("<div class=\"mon-row\"><span>最新版ビルド日時:</span><strong style=\"color:#cbd5e1;\">") + escapeHtml(otaLatestBuilt) + "</strong></div>") : String("")) + R"rawliteral(
+  <div class="mon-box" style="border-color: rgba(192,132,252,0.4); margin-top:10px;">
+    <div style="font-size:0.84rem;font-weight:700;color:)rawliteral" + String((otaLatestVer.length() > 0 && otaLatestVer != String(FIRMWARE_VERSION)) ? "#fbbf24" : "#34d399") + R"rawliteral(;">)rawliteral" + escapeHtml(otaCheckMsg) + R"rawliteral(</div>
+    )rawliteral" + (otaLastStatus.length() > 0 ? (String("<div style=\"font-size:0.78rem;color:#cbd5e1;margin-top:6px;\">前回の更新結果: ") + escapeHtml(otaLastStatus) + "</div>") : String("")) + R"rawliteral(
+  </div>
+  <form method="POST" action="/ota-check" style="margin:0;">
+    <button type="submit" class="btn-test" style="background: linear-gradient(135deg, #475569, #334155);">🔍 最新バージョンを再確認する</button>
+  </form>
+  <form method="POST" action="/ota-update" style="margin:0;" onsubmit="return confirm('校舎のWi-Fi経由で最新ファームウェアを取得して更新します。\n\n※更新中（約30〜60秒）は電源を抜かないでください。\n開始しますか？');">
+    <button type="submit" style="margin-top:10px;background: linear-gradient(135deg, #7c3aed, #4f46e5);">🚀 最新ファームウェアに更新する</button>
+  </form>
+  <div class="hint" style="margin-top:8px;">※更新ボタンを押すと本体が再起動し、保存済みの校舎Wi-Fiから最新版をダウンロードして書き換えます（Wi-Fi設定や校舎名は消えません）。</div>
 </div>
 <script>
 let lastSeq = -1;
@@ -642,6 +977,79 @@ void handlePortalSave() {
     ESP.restart();
 }
 
+void handleOtaCheck() {
+    if (savedSsid.length() == 0 && WiFi.status() != WL_CONNECTED) {
+        String errHtml = R"rawliteral(<!DOCTYPE html><html lang="ja"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Wi-Fi未設定</title>
+<style>body{font-family:sans-serif;background:#0f172a;color:#f8fafc;padding:24px;text-align:center;}.box{max-width:420px;margin:0 auto;background:#1e293b;padding:22px;border-radius:12px;border:1px solid #f59e0b;}a{display:inline-block;margin-top:14px;padding:10px 18px;border-radius:8px;background:#0284c7;color:#fff;text-decoration:none;font-weight:700;}</style>
+</head><body><div class="box"><h2 style="color:#fbbf24;">⚠️ 校舎のWi-Fiが未設定です</h2>
+<p style="font-size:0.88rem;color:#cbd5e1;">先に設定画面で校舎の2.4GHz Wi-Fiを保存して接続してから、バージョン確認を行ってください。</p>
+<a href="/">設定画面へ戻る</a></div></body></html>)rawliteral";
+        webServer.send(200, "text/html; charset=utf-8", errHtml);
+        return;
+    }
+
+    // 通常Wi-Fi稼働中 (studyspace.local等) から開いている場合はその場で即確認
+    if (!isSetupPortalMode && WiFi.status() == WL_CONNECTED) {
+        checkLatestFirmwareVersion(8000, false);
+        webServer.sendHeader("Location", "/", true);
+        webServer.send(302, "text/plain", "");
+        return;
+    }
+
+    // 設定モード (192.168.4.1) の場合は再起動して校舎Wi-Fiで確認後、自動で白点灯の設定モードへ戻る
+    prefs.begin("studyspace", false);
+    prefs.putInt("ota_action", 1);
+    prefs.end();
+
+    String html = R"rawliteral(<!DOCTYPE html><html lang="ja"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>最新版を確認中</title>
+<style>body{font-family:sans-serif;background:#0f172a;color:#f8fafc;padding:24px;text-align:center;}.box{max-width:420px;margin:0 auto;background:#1e293b;padding:22px;border-radius:12px;border:1px solid #38bdf8;}</style>
+</head><body><div class="box">
+<h2 style="color:#38bdf8;">🔍 最新バージョンを確認しています...</h2>
+<p style="font-size:0.9rem;color:#e2e8f0;line-height:1.6;">本体がいったん校舎のWi-Fiへ接続して最新情報を取得し、自動で<strong>設定モード（白点灯）</strong>に戻ります。</p>
+<p style="font-size:0.84rem;color:#94a3b8;line-height:1.6;">約10〜15秒後に本体ランプが<strong>白点灯</strong>に戻ったら、もう一度スマホを <code>StudySpace-Setup-XXXX</code> に繋いでこの画面を再読み込みしてください。</p>
+</div></body></html>)rawliteral";
+
+    webServer.send(200, "text/html; charset=utf-8", html);
+    buzzer.stop();
+    delay(1200);
+    ESP.restart();
+}
+
+void handleOtaUpdate() {
+    if (savedSsid.length() == 0 && WiFi.status() != WL_CONNECTED) {
+        String errHtml = R"rawliteral(<!DOCTYPE html><html lang="ja"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Wi-Fi未設定</title>
+<style>body{font-family:sans-serif;background:#0f172a;color:#f8fafc;padding:24px;text-align:center;}.box{max-width:420px;margin:0 auto;background:#1e293b;padding:22px;border-radius:12px;border:1px solid #f59e0b;}a{display:inline-block;margin-top:14px;padding:10px 18px;border-radius:8px;background:#0284c7;color:#fff;text-decoration:none;font-weight:700;}</style>
+</head><body><div class="box"><h2 style="color:#fbbf24;">⚠️ 校舎のWi-Fiが未設定です</h2>
+<p style="font-size:0.88rem;color:#cbd5e1;">先に設定画面で校舎の2.4GHz Wi-Fiを保存してから、ファームウェア更新を実行してください。</p>
+<a href="/">設定画面へ戻る</a></div></body></html>)rawliteral";
+        webServer.send(200, "text/html; charset=utf-8", errHtml);
+        return;
+    }
+
+    prefs.begin("studyspace", false);
+    prefs.putInt("ota_action", 2);
+    prefs.putString("ota_status", "⏳ 更新を実行中...");
+    prefs.end();
+
+    String html = R"rawliteral(<!DOCTYPE html><html lang="ja"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>ファームウェア更新開始</title>
+<style>body{font-family:sans-serif;background:#0f172a;color:#f8fafc;padding:24px;text-align:center;}.box{max-width:430px;margin:0 auto;background:#1e293b;padding:24px;border-radius:12px;border:1px solid #a855f7;}</style>
+</head><body><div class="box">
+<h2 style="color:#c084fc;">🚀 ファームウェア更新を開始します！</h2>
+<p style="font-size:0.9rem;color:#e2e8f0;line-height:1.6;">本体が再起動し、校舎のWi-Fi経由で最新ファームウェアをダウンロードして書き換えます（約30〜60秒）。</p>
+<div style="background:#0f172a;border-radius:8px;padding:12px;margin:12px 0;text-align:left;font-size:0.84rem;color:#cbd5e1;line-height:1.6;">
+  ・更新中：ランプが <strong>水色 ⇄ 紫</strong> で高速点滅します<br>
+  ・完了時：<strong>ピロリン♪</strong> と鳴り、自動で <strong>うすい青（通常待機）</strong> に戻ります<br>
+  ・⚠️ <strong>完了するまで電源を抜かないでください</strong>
+</div>
+<p style="font-size:0.78rem;color:#94a3b8;">※スマホのWi-Fiはこのまま通常のWi-Fiに戻して大丈夫です。</p>
+</div></body></html>)rawliteral";
+
+    webServer.send(200, "text/html; charset=utf-8", html);
+    buzzer.stop();
+    delay(1200);
+    ESP.restart();
+}
+
 // RFC 8910 (DHCP Option 114) 用グローバル定数（esp_netif_dhcps_option はポインタ参照を保持するため静的領域が必須）
 static const char* CAPTIVE_PORTAL_API_URI = "http://192.168.4.1/capport";
 
@@ -668,6 +1076,8 @@ void registerCaptivePortalRoutes() {
     webServer.on("/status", HTTP_GET, handleApiStatus);
     webServer.on("/test-buzzer", HTTP_POST, handleApiTestBuzzer);
     webServer.on("/save", HTTP_POST, handlePortalSave);
+    webServer.on("/ota-check", HTTP_POST, handleOtaCheck);
+    webServer.on("/ota-update", HTTP_POST, handleOtaUpdate);
 
     // iOS / macOS / iPadOS キャプティブポータル自動起動エンドポイント
     webServer.on("/hotspot-detect.html", HTTP_GET, sendCaptivePortalRedirect);
@@ -1193,10 +1603,45 @@ void setup() {
     }
 
     // 3. Wi-Fi 接続（繋がらなければ自動でスマホWeb設定モードを起動、タイムアウト7秒）
-    if (!connectToMultiWifi(7000)) {
+    // ※OTA予約中（更新/再確認）は長めの12秒待機して確実に校舎Wi-Fiへ接続する
+    unsigned long wifiBootTimeout = (otaPendingAction != 0) ? 12000 : 7000;
+    if (!connectToMultiWifi(wifiBootTimeout)) {
+        if (otaPendingAction != 0) {
+            prefs.begin("studyspace", false);
+            prefs.putInt("ota_action", 0);
+            prefs.end();
+            if (otaPendingAction == 2) {
+                saveOtaStatus("❌ 更新失敗：校舎のWi-Fiに接続できませんでした");
+            } else {
+                otaCheckMsg = "⚠️ 校舎のWi-Fiに接続できず最新版を確認できませんでした";
+                prefs.begin("studyspace", false);
+                prefs.putString("ota_chk_msg", otaCheckMsg);
+                prefs.end();
+            }
+            otaPendingAction = 0;
+        }
         Serial.println("[WIFI] 利用可能なWi-Fiが見つからないため、スマホWeb設定モードを起動します。");
         startSetupPortal();
         return;
+    }
+
+    // 3.5. 予約されたOTAアクションの実行（最優先でフラグを0にクリアして再起動ループを完全防止）
+    if (otaPendingAction != 0) {
+        int action = otaPendingAction;
+        otaPendingAction = 0;
+        prefs.begin("studyspace", false);
+        prefs.putInt("ota_action", 0);
+        prefs.end();
+
+        if (action == 2) {
+            // GitHub Releases から最新バイナリをダウンロード＆書き込み（成功すると内部で再起動）
+            performFirmwareOtaUpdate();
+        } else if (action == 1) {
+            // 最新バージョンを再確認してから自動で設定モード（白点灯）へ戻る
+            checkLatestFirmwareVersion(8000, true);
+            startSetupPortal();
+            return;
+        }
     }
 
     setIdleLed();
@@ -1208,6 +1653,9 @@ void setup() {
 
     // 4. サーバーへの初回起動Pingはloop()の初回に実行（起動直後のNFC反応と診断コマンド応答を最優先にする）
     pendingBootPing = true;
+    pendingInitialOtaCheck = true;
+    bootCompleteMs = millis();
+    lastBgOtaCheckMs = millis();
 }
 
 // ============================================================================
@@ -1227,6 +1675,18 @@ void loop() {
         sendPingToServer();
     }
 
+    // バックグラウンドでの最新ファームウェア確認（起動15秒後に1回 ＋ 以降6時間おき）
+    if (!isSetupPortalMode && WiFi.status() == WL_CONNECTED) {
+        if (pendingInitialOtaCheck && (millis() - bootCompleteMs >= 15000)) {
+            pendingInitialOtaCheck = false;
+            lastBgOtaCheckMs = millis();
+            checkLatestFirmwareVersion(6000, false);
+        } else if (!pendingInitialOtaCheck && (millis() - lastBgOtaCheckMs >= OTA_BG_CHECK_MS)) {
+            lastBgOtaCheckMs = millis();
+            checkLatestFirmwareVersion(6000, false);
+        }
+    }
+
     // スマホWeb設定モード中・通常Wi-Fi稼働中ともにWebモニターリクエストを高頻度で処理
     // （設定モード中はDNSクエリを取りこぼさないよう複数回処理する）
     if (isSetupPortalMode) {
@@ -1244,6 +1704,11 @@ void loop() {
         while (digitalRead(BTN_PIN) == LOW) {
             buzzer.update();
             if (millis() - pressStart >= 2000) {
+                // 校舎Wi-Fiに接続中なら、Wi-Fiを切る直前に最新バージョンを最大8秒間確認してメモする
+                if (!isSetupPortalMode && WiFi.status() == WL_CONNECTED) {
+                    blinkLedStartup(0, 45, 55, 2, 100);
+                    checkLatestFirmwareVersion(8000, true);
+                }
                 blinkLedStartup(20, 35, 60, 3, 120);
                 startSetupPortal();
                 return;

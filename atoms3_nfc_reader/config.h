@@ -69,3 +69,18 @@ static const int DEFAULT_WIFI_COUNT = sizeof(DEFAULT_WIFI_LIST) / sizeof(DEFAULT
 
 // 同一カードの連続二重タッチ防止クールダウン時間（ミリ秒）
 #define TOUCH_COOLDOWN_MS   3000
+
+// ============================================================================
+// 7. 無線ファームウェア更新 (OTA / GitHub Releases) 設定
+// ============================================================================
+#if __has_include("version_generated.h")
+#include "version_generated.h"
+#endif
+
+#ifndef FIRMWARE_VERSION
+#define FIRMWARE_VERSION    "2026.12.14-local"
+#endif
+
+#define OTA_VERSION_URL     "https://github.com/y-ogawa013245/studyspace-reader-firmware/releases/download/latest/version.json"
+#define OTA_BINARY_URL      "https://github.com/y-ogawa013245/studyspace-reader-firmware/releases/download/latest/firmware_app.bin"
+#define OTA_BG_CHECK_MS     (6UL * 60UL * 60UL * 1000UL) // 6時間ごとにバックグラウンド確認

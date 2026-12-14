@@ -27,19 +27,50 @@ jobs:
           arduino-cli core install m5stack:esp32
           arduino-cli lib install "M5Unified" "M5UnitUnified" "M5Unit-NFC"
 
-      - name: Compile ATOMS3 Firmware (.merged.bin)
+      - name: Compile ATOMS3 Firmware (.merged.bin & OTA firmware_app.bin)
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path build -Force | Out-Null
+          New-Item -ItemType Directory -Path dist -Force | Out-Null
+
+          $jst = [System.TimeZoneInfo]::ConvertTimeBySystemTimeZoneId([DateTime]::UtcNow, "Tokyo Standard Time")
+          $shortSha = if ($env:GITHUB_SHA -and $env:GITHUB_SHA.Length -ge 7) { $env:GITHUB_SHA.Substring(0, 7) } else { "manual" }
+          $fwVersion = "$($jst.ToString('yyyy.MM.dd'))-$shortSha"
+          $builtAt = $jst.ToString("yyyy-MM-dd HH:mm JST")
+
+          $verHeader = "#pragma once`n#define FIRMWARE_VERSION `"$fwVersion`"`n"
+          [System.IO.File]::WriteAllText((Join-Path $PWD "atoms3_nfc_reader/version_generated.h"), $verHeader, [System.Text.UTF8Encoding]::new($false))
+          Write-Host "Building FIRMWARE_VERSION=$fwVersion ($builtAt)"
+
           arduino-cli compile `
             --fqbn m5stack:esp32:m5stack_atoms3 `
             --build-property "build.extra_flags=-DUSING_UNIT_NFC -DARDUINO_USB_MODE=1 -DARDUINO_USB_CDC_ON_BOOT=1" `
             --output-dir build `
             atoms3_nfc_reader
+
           $merged = Get-ChildItem -Path build -Filter "*.merged.bin" | Select-Object -First 1
-          if ($merged) {
-            Copy-Item $merged.FullName -Destination "build/firmware_merged.bin" -Force
+          if (-not $merged) { throw "merged.bin が生成されませんでした" }
+          Copy-Item $merged.FullName -Destination "build/firmware_merged.bin" -Force
+
+          # OTA無線更新用のアプリ単体バイナリ (atoms3_nfc_reader.ino.bin) を抽出
+          $appBin = Get-ChildItem -Path build -Filter "*.ino.bin" | Where-Object {
+            $_.Name -notmatch "\.(merged|bootloader|partitions|boot_app0)\."
+          } | Select-Object -First 1
+          if (-not $appBin) { throw "OTA用アプリバイナリ (*.ino.bin) が見つかりませんでした" }
+          if ($appBin.Length -lt 100000) { throw "OTA用アプリバイナリのサイズが異常です: $($appBin.Length)" }
+          Copy-Item $appBin.FullName -Destination "dist/firmware_app.bin" -Force
+          Write-Host "OTA binary ready: $($appBin.Name) ($($appBin.Length) bytes)"
+
+          # マイコンがバージョン確認に読む version.json を生成
+          $versionObj = [ordered]@{
+            version  = $fwVersion
+            built_at = $builtAt
+            url      = "https://github.com/y-ogawa013245/studyspace-reader-firmware/releases/download/latest/firmware_app.bin"
+            size     = [int64]$appBin.Length
           }
+          $versionJson = $versionObj | ConvertTo-Json -Compress
+          [System.IO.File]::WriteAllText((Join-Path $PWD "dist/version.json"), $versionJson, [System.Text.UTF8Encoding]::new($false))
+          Write-Host "version.json: $versionJson"
 
       - name: Download standalone esptool.exe
         shell: pwsh
@@ -59,9 +90,12 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: studyspace-atoms3-installers
-          path: dist/studyspace-atoms3-installer-*.zip
+          path: |
+            dist/studyspace-atoms3-installer-*.zip
+            dist/firmware_app.bin
+            dist/version.json
 
-      - name: Publish Installer ZIPs to Latest GitHub Release
+      - name: Publish Installer ZIPs & OTA Firmware to Latest GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
@@ -70,8 +104,11 @@ jobs:
             StudySpace 単体ICカードリーダー (M5Stack ATOMS3 Lite + ST25R3916 + Unit Buzzer) 用の最新ファームウェア＆簡単インストーラーパッケージです。
             - **Windows用**: `studyspace-atoms3-installer-win.zip` (`setup.exe`)
             - **macOS用**: `studyspace-atoms3-installer-mac.zip` (`setup.command`)
+            - **無線更新 (OTA) 用**: `firmware_app.bin` / `version.json`（マイコン設定画面から自動取得）
           prerelease: false
           make_latest: true
           files: |
             dist/studyspace-atoms3-installer-win.zip
             dist/studyspace-atoms3-installer-mac.zip
+            dist/firmware_app.bin
+            dist/version.json
